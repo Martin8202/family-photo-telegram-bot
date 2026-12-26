@@ -116,3 +116,11 @@ def test_reads_old_list_during_scan_and_keeps_added(tmp_path, monkeypatch):
     assert {f["path"] for f in idx.folders} == {"舊的", "新的", "機器人建的"}
     reloaded = fs.FolderIndex(tmp_path / "folders.json", root)
     assert reloaded.load() and len(reloaded.folders) == 3
+
+
+def test_unrelated_folders_are_not_offered():
+    """12/26 扮演家人實測：找新旅行卻跳出不相干的資料夾，會讓人以為要點它。"""
+    folders = [{"name": n, "path": n, "mtime": 0} for n in ("98年1月101跨年煙火", "第一天", "2026-01-10聚餐")]
+    assert [f["name"] for f in fs.match("2027-01-10日本賞雪", folders)] == []
+    assert [f["name"] for f in fs.match("第五天古城球場", folders)] == [], "第一天和第五天不是同一個"
+    assert [f["name"] for f in fs.match("1月10日", folders)] == ["2026-01-10聚餐"]

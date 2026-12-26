@@ -9,23 +9,45 @@ import logging
 from typing import Optional
 
 
+def folder_text(path: str) -> str:
+    """資料夾位置：「金門」、「金門」裡的「第一天」（不用反斜線）。"""
+    return "裡的".join(f"「{part}」" for part in path.split("\\"))
+
+
 def msg_upload_success(uploader: str, folder: str, count: int, dest_label: str) -> str:
-    return f"✅ {uploader} 上傳成功：{folder}／{dest_label}／{count} 張"
+    return f"✅ {uploader} 上傳成功：{count} 張放進{folder_text(folder)}（{dest_label}）"
 
 
-def msg_correction(uploader: str, from_folder: str, to_folder: str, remain_count: int) -> str:
-    return (
-        f"⚠️ {uploader} 傳錯更正：從「{from_folder}」改到「{to_folder}」，"
-        f"「{from_folder}」裡有 {remain_count} 張需要你手動清理，詳見待清理清單"
-    )
+def msg_correction(uploader: str, from_folder: str, to_folder: str, moved_count: int, remain_count: int,
+                   kept_count: int = 0, failed_count: int = 0) -> str:
+    """張數各講各的：轉了幾張、要手動刪幾張、不確定的幾張、沒轉成的幾張。"""
+    text = f"↪️ {uploader} 說傳錯了：{moved_count} 張已從{folder_text(from_folder)}複製到{folder_text(to_folder)}"
+    if remain_count:
+        text += f"\n・舊位置的 {remain_count} 張舊檔要你手動刪，檔名在待清理清單"
+    if kept_count:
+        text += f"\n・舊位置另外 {kept_count} 張是更早之前就有的，不確定要不要留，沒有列進清單"
+    if failed_count:
+        text += f"\n🔴 有 {failed_count} 張沒有轉成功，還在舊位置"
+    return text
+
+
+def msg_upload_all_existing(uploader: str, folder: str, count: int) -> str:
+    return f"ℹ️ {uploader} 傳的 {count} 張，{folder_text(folder)}裡本來就有了，沒有重複存"
 
 
 def msg_restart_residue(uploader: str, folder: str, count: int) -> str:
-    return f"🔄 {uploader} 中途重新開始，「{folder}」已寫入 {count} 張為中止殘留，詳見待清理清單"
+    return (f"🔄 {uploader} 傳到一半按了重新開始，{folder_text(folder)}裡已經存了 {count} 張\n"
+            "不需要的話請手動刪，檔名在待清理清單")
 
 
-def msg_write_failure(uploader: str, folder: str, dest_label: str, error: str) -> str:
-    return f"🔴 寫入失敗：{uploader}／{folder}／{dest_label}\n原因：{error}\n已保留於暫存區，將自動重試"
+def msg_write_failure(uploader: str, folder: str, count: int, error: str) -> str:
+    return (f"🟠 {uploader} 有 {count} 張暫時存不進{folder_text(folder)}\n原因：{error}\n"
+            "照片還在暫存區，沒有不見，最後結果看下一則通知")
+
+
+def msg_write_still_failed(uploader: str, folder: str, count: int, error: str) -> str:
+    return (f"🔴 {uploader} 有 {count} 張重試後還是存不進{folder_text(folder)}\n原因：{error}\n"
+            "照片留在暫存區，沒有不見。確認 Google Drive 正常後，重開機器人就會自動補存")
 
 
 def msg_new_registration(name: str, telegram_id: int) -> str:
@@ -37,14 +59,14 @@ def msg_unapproved_contact(name: str, telegram_id: int) -> str:
 
 
 def msg_health_check_failed(dest_label: str, error: str) -> str:
-    return f"🔴 健檢失敗：{dest_label}\n原因：{error}"
+    return f"🔴 {dest_label} 現在不能用\n原因：{error}\n這段時間傳來的照片會先收在暫存區"
 
 
 def msg_download_failure(uploader: str, folder: str, count: int, error: str) -> str:
     return (
-        f"🔴 從 Telegram 下載照片失敗：{uploader}／{folder}／{count} 張\n"
+        f"🔴 {uploader} 有 {count} 張從 Telegram 收不下來（要放進：{folder}）\n"
         f"原因：{error}\n"
-        f"已記入 file_index.csv（保留 file_id），可用 redownload.py 事後補救"
+        f"這批結束時會請對方再傳一次；也可以用 redownload.py 補（已記在 file_index.csv）"
     )
 
 
@@ -53,9 +75,17 @@ def msg_log_write_failure(what: str, error: str) -> str:
         f"🔴 寫入「{what}」失敗，這次的紀錄沒有存進去\n"
         f"最可能的原因：你正用 Excel 開著這個檔案，Windows 會鎖住它不讓程式寫入。\n"
         f"請把 Excel 關掉，之後的紀錄就會恢復正常。\n"
-        f"（照片本身完全不受影響，已經正常存好了；這次漏掉的內容可到 logs/photo-bot.log 查回）\n"
+        f"（這只影響紀錄，不影響照片；這次漏掉的內容可到 logs/photo-bot.log 查回）\n"
         f"錯誤訊息：{error}"
     )
+
+
+def msg_prune_failed(error: str) -> str:
+    return f"🔴 待清理清單這次沒有整理成功，清單維持原樣，24 小時後會再試\n可能是你正用 Excel 開著它。錯誤訊息：{error}"
+
+
+def msg_network_blip(error: str) -> str:
+    return f"⚪ 網路短暫中斷，已自動重新連線，不用處理\n（{error}）"
 
 
 def msg_unhandled_error(where: str, error_type: str, error: str) -> str:
@@ -64,7 +94,7 @@ def msg_unhandled_error(where: str, error_type: str, error: str) -> str:
 
 def msg_recovery_report(lines: list[str]) -> str:
     body = "\n".join(lines) if lines else "（無未完成批次）"
-    return f"🔁 程式重啟復原報告：\n{body}"
+    return f"🔁 機器人重新啟動，上次沒存完的照片：\n{body}"
 
 
 # ── 使用者端訊息（簡單、不揭露背後細節） ────────────
@@ -136,7 +166,7 @@ def user_msg_pending_discarded(count: int) -> str:
 
 
 def msg_pending_discarded_for_admin(uploader: str, count: int) -> str:
-    return f"🗑️ {uploader} {count} 張未選資料夾，已自動清除"
+    return f"🗑️ {uploader} 傳了 {count} 張但一直沒選資料夾，提醒後也沒回應，暫存已清掉（沒有存進 Google Drive）"
 
 
 def user_msg_sub_parent_prompt(has_choices: bool) -> str:
@@ -146,7 +176,7 @@ def user_msg_sub_parent_prompt(has_choices: bool) -> str:
 
 
 def user_msg_sub_parent_none(query: str) -> str:
-    return f"「照片」裡找不到叫「{query}」的資料夾。換個字再打一次，或新建一個"
+    return f"找不到叫「{query}」的資料夾。換個字再打一次，或新建一個"
 
 
 def user_msg_new_parent_note(parent: str, has_results: bool) -> str:
@@ -161,6 +191,10 @@ def user_msg_sub_name_prompt(parent: str, has_subs: bool) -> str:
             "要建新的，直接打名稱，例如「烤肉」"
         )
     return f"「{parent}」裡面還沒有資料夾。新資料夾要叫什麼？直接打名稱，例如「烤肉」"
+
+
+def user_msg_sub_carry_prompt(parent: str, name: str) -> str:
+    return f"「{parent}」裡面已經有這些資料夾，是同一個就直接點；都不是就新建「{name}」"
 
 
 def user_msg_new_parent_name_prompt(parent: str) -> str:
@@ -199,8 +233,9 @@ def user_msg_error_generic() -> str:
     return "出了點狀況，已通知管理員"
 
 
-def user_msg_partial_pending() -> str:
-    return "有一部分還在處理中，已通知管理員"
+def user_msg_partial_pending(stored: int, failed: int, folder: str) -> str:
+    text = f"⚠️ 有 {failed} 張還沒存進{folder_text(folder)}，照片沒有不見，已通知管理員處理，不用再傳一次"
+    return text + (f"\n其他 {stored} 張已經存好了" if stored else "")
 
 
 def user_msg_restart_confirm(count: int) -> str:
@@ -215,12 +250,25 @@ def user_msg_restart_while_saving() -> str:
     return "這批已經在存了（或已經存好），沒辦法中途停下來。存好後如果放錯資料夾，可以按「↩️ 這批傳錯了」"
 
 
+def user_msg_correction_picker() -> str:
+    return "這批要改放到哪個資料夾？"
+
+
 def user_msg_correction_same_folder(folder: str) -> str:
-    return f"這批本來就在「{folder}」了，請選另一個資料夾"
+    return f"這批本來就在{folder_text(folder)}了，請選另一個資料夾"
 
 
-def user_msg_correction_done(count: int, new_folder: str) -> str:
-    return f"✅ 已經幫你把這 {count} 張改放到「{new_folder}」了"
+def user_msg_correction_done(count: int, new_folder: str, already: int = 0, failed: int = 0) -> str:
+    text = f"✅ 已經幫你把這 {count} 張改放到{folder_text(new_folder)}了"
+    if already:
+        text += f"\n（其中 {already} 張那裡本來就有，沒有重複存）"
+    if failed:
+        text += f"\n⚠️ 還有 {failed} 張沒有轉成功，留在原本的資料夾，已通知管理員"
+    return text
+
+
+def user_msg_already_corrected() -> str:
+    return "這批已經改放過了。還要再改的話，請按最新那則訊息的「↩️ 這批傳錯了」"
 
 
 def user_msg_batch_expired() -> str:
@@ -237,7 +285,7 @@ def user_msg_batch_expired() -> str:
 
 
 def user_msg_correction_processing(new_folder: str) -> str:
-    return f"📦 已收到，正在把這批搬到「{new_folder}」，請稍等…"
+    return f"📦 已收到，正在把這批搬到{folder_text(new_folder)}，請稍等…"
 
 
 def user_msg_correction_progress(progress_bar_text: str) -> str:
@@ -245,7 +293,7 @@ def user_msg_correction_progress(progress_bar_text: str) -> str:
 
 
 def user_msg_correction_failed(new_folder: str) -> str:
-    return f"⚠️ 搬到「{new_folder}」的過程出了狀況，已通知管理員處理"
+    return f"⚠️ 搬到{folder_text(new_folder)}的過程出了狀況，已通知管理員處理"
 
 
 def user_msg_health_check_failed() -> str:
@@ -261,7 +309,7 @@ def user_msg_continue_receiving() -> str:
 
 
 def user_msg_upload_ready(folder: str) -> str:
-    return f"✅ 好的，放進「{folder}」。照片停了就會自動開始上傳，不用再按按鈕"
+    return f"✅ 好的，放進{folder_text(folder)}。照片停了就會自動開始上傳，不用再按按鈕"
 
 
 # ── 選資料夾畫面（V2 §3.1～§3.4）──
@@ -272,13 +320,54 @@ def user_msg_picker(count: int) -> str:
 
 def user_msg_picker_search_prompt() -> str:
     return (
-        "請打資料夾名稱裡的字或日期，例如「金門」或「7/2」，找不到可以直接新建\n"
-        "要建在某個資料夾裡面，請打「上層/新名稱」，例如「金門/第一天」"
+        "請打資料夾名稱裡的字或日期，例如「金門」或「7/2」"
     )
 
 
 def user_msg_picker_new_prompt() -> str:
-    return "請打新資料夾的名稱，記得加日期，例如「2026-07-02金門之旅」"
+    return "請打新資料夾的名稱，記得加日期，例如「2026-07-02金門之旅」\n要分第一天、第二天的旅行，先打旅行的名稱就好"
+
+
+def user_msg_place(name: str, is_new: bool, is_day: bool) -> str:
+    here = f"📥 照片直接放進「{name}」"
+    if not is_new:
+        return (f"要放進「{name}」，照片要怎麼放？\n{here}\n"
+                "🗂️ 在裡面開一個新的，例如「第三天」\n📂 放進裡面原本有的")
+    sub = "🗂️ 在裡面先分一個子資料夾，例如「第一天」"
+    if is_day:
+        return (f"「{name}」看起來是某趟旅行的其中一天，照片要怎麼放？\n"
+                f"↪️ 選是哪一趟旅行，放進那個資料夾裡\n{here}（自己一個資料夾）\n🗂️ 在裡面再分子資料夾，例如「上午」")
+    return (f"「{name}」是新的資料夾，照片要怎麼放？\n{here}\n{sub}\n"
+            f"↪️ 「{name}」要開在以前的旅行或活動裡面")
+
+
+def user_msg_you_chose(choice: str) -> str:
+    return f"👉 你選了：{choice}"
+
+
+def user_msg_picker_expired() -> str:
+    return "這個畫面已經過期了。要上傳就直接把照片傳給我；要改放位置，請再按一次「↩️ 這批傳錯了」"
+
+
+def user_msg_new_sub_prompt(parent: str) -> str:
+    return f"「{parent}」裡面的新資料夾要叫什麼？直接打名稱，例如「第一天」"
+
+
+def user_msg_old_subs(parent: str) -> str:
+    return f"「{parent}」裡面有這些資料夾，點一個就放進去。都不是的話，直接打新的名稱"
+
+
+def user_msg_no_old_subs(parent: str) -> str:
+    return f"「{parent}」裡面沒有舊資料夾。請直接打名稱新增一個，例如「第一天」"
+
+
+def user_msg_new_similar(name: str) -> str:
+    return f"以前有這些跟「{name}」相近的資料夾，是同一個的話直接點："
+
+
+def user_msg_into_old_prompt(name: str, has_choices: bool) -> str:
+    how = "點一個，或直接打字找" if has_choices else "請打資料夾名稱裡的字找"
+    return f"要把「{name}」放進哪個以前的資料夾？{how}"
 
 
 def user_msg_search_results() -> str:
@@ -294,11 +383,11 @@ def user_msg_ask_add_date(name: str) -> str:
 
 
 def user_msg_already_chosen(folder: str) -> str:
-    return f"已經選好「{folder}」了，照片直接傳就好；要換資料夾請按 🔄 重新開始"
+    return f"已經選好{folder_text(folder)}了，照片直接傳就好；要換資料夾請按 🔄 重新開始"
 
 
 def user_msg_queued_next(count: int, folder: str) -> str:
-    return f"上一批存好的時候又收到 {count} 張，一樣放進「{folder}」，照片停了就會自動上傳"
+    return f"上一批存好的時候又收到 {count} 張，一樣放進{folder_text(folder)}，照片停了就會自動上傳"
 
 
 def user_msg_folder_exists(folder: str, dest_labels: list) -> str:
@@ -310,7 +399,7 @@ def user_msg_folder_exists(folder: str, dest_labels: list) -> str:
     結果混進舊照片裡。
     """
     where = "、".join(dest_labels)
-    return f"📁 「{folder}」這個資料夾已經有了（{where}），照片會直接存進去，不會另外開新的"
+    return f"📁 {folder_text(folder)}這個資料夾已經有了（{where}），照片會直接存進去，不會另外開新的"
 
 
 def user_msg_status(count: int, stored: int = 0, confirming: bool = False) -> str:
@@ -356,26 +445,30 @@ def user_msg_done(count: int, folder: str, dest_label: str, skipped_count: int =
     正是這樣來的）。`skipped_count` 是使用者選擇「不用存」的重複張數，一併交代
     才不會讓他以為漏傳。
     """
-    base = f"✅ 完成！{count} 張 → {folder}（{dest_label}）"
+    base = f"✅ 完成！{count} 張 → {folder_text(folder)}（{dest_label}）"
     if skipped_count > 0:
         base += f"\n（另有 {skipped_count} 張相簿裡已經有了，依你的選擇沒有重複存）"
     return base
 
 
+def user_msg_all_existing(count: int, folder: str) -> str:
+    return f"👌 這 {count} 張{folder_text(folder)}裡本來就有了，沒有重複存"
+
+
 def user_msg_duplicate_ask(count: int, folder: str) -> str:
     return (
-        f"💡 這次有 {count} 張，相簿「{folder}」裡已經有一模一樣的了。\n"
+        f"💡 這次有 {count} 張，{folder_text(folder)}裡已經有一模一樣的了。\n"
         f"還要再存一份嗎？"
     )
 
 
 def user_msg_duplicate_copying(count: int, folder: str) -> str:
     """按下「還是存一份」的即時回覆。複製可能要跑一陣子，先讓使用者知道有收到。"""
-    return f"好的，正在把這 {count} 張也存進「{folder}」…"
+    return f"好的，正在把這 {count} 張也存進{folder_text(folder)}…"
 
 
 def user_msg_duplicate_copied(count: int, folder: str) -> str:
-    return f"✅ 好的，這 {count} 張也存進「{folder}」了"
+    return f"✅ 好的，這 {count} 張也存進{folder_text(folder)}了"
 
 
 def user_msg_duplicate_skipped(count: int) -> str:
@@ -384,8 +477,8 @@ def user_msg_duplicate_skipped(count: int) -> str:
 
 def msg_duplicates_for_admin(uploader: str, folder: str, count: int) -> str:
     return (
-        f"⚠️ {uploader}「{folder}」本次有 {count} 張與相簿既有照片重複，"
-        f"已依零刪除原則另存副本，檔名逐筆記於待清理清單，請確認後手動刪除"
+        f"ℹ️ {uploader} 選了「還是存一份」：{folder_text(folder)}裡有 {count} 張現在各有兩份\n"
+        f"多存的那份列在待清理清單，不需要的話可以刪"
     )
 
 

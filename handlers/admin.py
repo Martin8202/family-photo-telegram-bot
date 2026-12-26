@@ -114,7 +114,7 @@ async def run_maintenance(context: ContextTypes.DEFAULT_TYPE) -> None:
             await notifier.notify_admin(notify.msg_cleanup_pruned(*counts))
     except Exception as exc:  # noqa: BLE001
         logger.exception("整理待清理清單失敗")
-        await notifier.notify_admin(notify.msg_log_write_failure("待清理清單（整理）", str(exc)))
+        await notifier.notify_admin(notify.msg_prune_failed(str(exc)))
     try:
         await asyncio.to_thread(
             backup_data, bd["data_dir"], backup_root(config), date.today(), getattr(config, "BACKUP_EVERY_DAYS", 7)

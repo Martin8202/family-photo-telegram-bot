@@ -107,6 +107,10 @@ class CompletedBatch:
     written_paths: dict  # dest_label -> list[Path]，該次寫入各目的地的實際檔案路徑
     completed_at: datetime
     corrected: bool = False  # 「這批傳錯了」只能生效一次（防重複點擊, §6.3）
+    # 這批裡「資料夾本來就有、沒有重複存」的照片，指向原本那一份：更正時要整批一起過去，
+    # 只轉新存的那幾張，使用者會誤以為全部都轉了（12/26）
+    existing_paths: dict = field(default_factory=dict)  # dest_label -> [(file_id, 路徑)]
+    message_id: Optional[int] = None  # 帶著「↩️ 這批傳錯了」的那一則訊息
 
 
 @dataclass
@@ -143,6 +147,8 @@ class UploadSession:
     existing_fingerprints: dict = field(default_factory=dict)
     # 偵測到重複、刻意沒有複製的照片：file_id -> (ReceivedFile, [目的地標籤])
     duplicate_files: dict = field(default_factory=dict)
+    # 上面這些照片在資料夾裡原本的那一份：dest_label -> [(file_id, 路徑)]，「這批傳錯了」整批轉移時用
+    existing_paths: dict = field(default_factory=dict)
     # 使用者最後決定「不用存」的重複照片；收尾宣告要據此扣掉張數
     skipped_duplicates: list = field(default_factory=list)
     flushed_count: int = 0  # 已進入過複製流程（成功或失敗）的張數
@@ -224,6 +230,7 @@ class SessionManager:
     def __init__(self) -> None:
         self._sessions: dict[int, UploadSession] = {}
         self._last_batches: dict[int, CompletedBatch] = {}
+        self._batches_by_message: dict[tuple, CompletedBatch] = {}  # (telegram_id, 訊息編號) → 那一批
         self._pending_duplicates: dict[int, PendingDuplicates] = {}
         # V2 D24：上一批寫入中又傳進來的照片。不放進 _sessions，逾時巡邏才不會碰到它
         self._queued: dict[int, UploadSession] = {}
@@ -270,6 +277,23 @@ class SessionManager:
     def get_last_batch(self, telegram_id: int) -> Optional[CompletedBatch]:
         return self._last_batches.get(telegram_id)
 
+    def bind_batch_message(self, batch: CompletedBatch, message_id: Optional[int]) -> None:
+        """記住哪一則訊息的「↩️ 這批傳錯了」是哪一批。"""
+        batch.message_id = message_id
+        if message_id is not None:
+            self._batches_by_message[(batch.telegram_id, message_id)] = batch
+
+    def get_batch_for_message(self, telegram_id: int, message_id: Optional[int]) -> Optional[CompletedBatch]:
+        """
+        按了某一則訊息的「↩️ 這批傳錯了」是要改哪一批。對不上就回 None，**不可以**拿最近一批頂替：
+        往上捲按到較早那批，搬走的會是另一批照片。只有最近一批的訊息沒送成功時才退回用它。
+        """
+        found = self._batches_by_message.get((telegram_id, message_id))
+        if found is not None:
+            return found
+        last = self._last_batches.get(telegram_id)
+        return last if last is not None and last.message_id is None else None
+
     def purge_expired_batches(self, max_age_min: int, now: Optional[datetime] = None) -> int:
         """
         清掉太久以前的已完成批次，回收記憶體。回傳清掉幾筆。
@@ -287,6 +311,8 @@ class SessionManager:
         expired = [tid for tid, b in self._last_batches.items() if b.completed_at < cutoff]
         for tid in expired:
             del self._last_batches[tid]
+        for key in [k for k, b in self._batches_by_message.items() if b.completed_at < cutoff]:
+            del self._batches_by_message[key]
         return len(expired)
 
     # ── 待決的重複照片（等使用者回答要不要還是存） ──

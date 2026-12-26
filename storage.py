@@ -186,6 +186,27 @@ def scan_existing_fingerprints(dest_dir: Path) -> dict:
     return found
 
 
+def index_existing(dest_dir: Path) -> dict:
+    """資料夾裡原有的檔案：(指紋或檔名, 大小) → 路徑。判斷標準跟 scan_existing_fingerprints 一樣。"""
+    found: dict = {}
+    try:
+        with os.scandir(Path(dest_dir)) as it:
+            for entry in it:
+                try:
+                    if entry.is_file():
+                        size = entry.stat().st_size
+                        found.setdefault((existing_key(entry.name), size), Path(entry.path))
+                except OSError:
+                    continue
+    except OSError:
+        pass  # 資料夾還不存在、或列不出來：當作沒有
+    return found
+
+
+def existing_key(filename: str) -> str:
+    return extract_fingerprint(filename) or doc_dup_key(filename)
+
+
 DOC_NAME_SEP = "~"  # 文件暫存檔名＝{file_id}~{原檔名}；file_id 是 base64url，不會有 ~
 
 

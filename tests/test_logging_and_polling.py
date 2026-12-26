@@ -139,14 +139,16 @@ def test_own_logs_are_not_affected(isolated_logging):
 
 # ── long polling 等待時間 ────────────────────────────────
 
-def test_poll_timeout_matches_telegram_server_cap():
+def test_poll_timeout_is_the_chosen_value_within_server_cap():
     """
-    50 秒是**實測出來的天花板**，不是隨手挑的數字。
+    20 秒是 2026-12-02 為了減少 httpx.ReadError 選的值（見 bot.py 的說明），
+    改動時要連同說明一起改，所以這裡釘住。
 
-    Telegram 伺服器不論你要求多久都在約 50.2 秒關閉連線（有人設 300 秒、
-    量了 36 次請求，全都落在 50.18~50.21 秒）。設得比這更大沒有任何效果。
+    上限是 50：Telegram 伺服器不論你要求多久都在約 50.2 秒關閉連線（有人設
+    300 秒、量了 36 次請求，全都落在 50.18~50.21 秒）。設得比這更大沒有任何效果。
     """
-    assert bot.POLL_TIMEOUT_SEC == 50
+    assert bot.POLL_TIMEOUT_SEC == 20
+    assert bot.POLL_TIMEOUT_SEC <= 50
 
 
 def test_main_actually_passes_the_timeout_to_polling(monkeypatch):
@@ -172,10 +174,11 @@ def test_main_actually_passes_the_timeout_to_polling(monkeypatch):
 def test_read_timeout_leaves_room_for_the_server_response(monkeypatch):
     """
     PTB 會把 HTTP read timeout 設為 `基礎值 + polling timeout`。
-    若這個和小於伺服器實際回應的 ~50.2 秒，每一次輪詢都會逾時——
-    這是拉長等待時間時最容易踩到的坑，所以留一個測試守著。
+    伺服器在「要求的等待秒數」到了才回應（最多約 50.2 秒），若 read timeout
+    不比這個時間多留一點，每一次輪詢都會逾時——調整等待時間時最容易踩到的坑。
     """
     from telegram.request import HTTPXRequest
 
     base = HTTPXRequest().read_timeout or 0
-    assert base + bot.POLL_TIMEOUT_SEC > 50.2
+    server_responds_at = min(bot.POLL_TIMEOUT_SEC, 50.2)
+    assert base + bot.POLL_TIMEOUT_SEC > server_responds_at + 1

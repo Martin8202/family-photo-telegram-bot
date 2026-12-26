@@ -73,6 +73,7 @@ logger = logging.getLogger("photo-bot.upload")
 
 AWAITING_CORRECTION_FLAG = "awaiting_correction_folder"
 CORRECTION_FLAG_AT = "awaiting_correction_folder_at"
+CORRECTION_BATCH = "correction_batch"  # 按了哪一則訊息的「↩️ 這批傳錯了」，就是改那一批
 
 NOT_STARTED_REMINDER_KEY = "last_not_started_reminder_at"
 NOT_STARTED_REMINDER_COOLDOWN_SEC = 30
@@ -180,6 +181,34 @@ async def _delete_message_safe(context: ContextTypes.DEFAULT_TYPE, chat_id: int,
         pass  # 刪不掉（例如使用者手動刪過）也無妨
 
 
+async def freeze_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: Optional[int], text: str) -> None:
+    """訊息留著給人回頭看，按鈕收掉（12/27）。收不掉也沒關係：選資料夾只認最新那一則的按鈕。"""
+    if message_id is None:
+        return
+    try:
+        await context.bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text, reply_markup=None)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("收掉舊畫面的按鈕失敗：%s", exc)
+
+
+async def note_choice(query, context: ContextTypes.DEFAULT_TYPE, telegram_id: int, choice: str) -> None:
+    """按了某一則訊息上的按鈕：那一則留著、寫上選了什麼、按鈕收掉。"""
+    msg = getattr(query, "message", None)
+    text = getattr(msg, "text", None)  # 超過 48 小時的訊息拿不到文字，就不動它
+    if text:
+        await freeze_message(context, telegram_id, msg.message_id, f"{text}\n{notify.user_msg_you_chose(choice)}")
+
+
+async def remove_buttons(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: Optional[int]) -> None:
+    """只收按鈕、不動文字（不知道原本文字時用，例如背景逾時清除）。"""
+    if message_id is None:
+        return
+    try:
+        await context.bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("收掉舊畫面的按鈕失敗：%s", exc)
+
+
 async def _write_record_safe(context: ContextTypes.DEFAULT_TYPE, what: str, fn, *args) -> bool:
     """
     寫入 CSV 紀錄檔／成員清單，失敗只記 log ＋ 通知管理員，**絕不中斷照片處理流程**。
@@ -271,13 +300,14 @@ async def _start_batch(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, nam
     )
     if not queued:
         _clear_correction_flag(context)
+        folder_picker.clear(context)  # 上一批選到一半就逾時清掉的進度，不可以接到新的一批
         await _log_step(context, telegram_id, name, "開始上傳")
     if config.HEALTH_CHECK_ON_SESSION:
         # 只看不寫；G: 不能用也照收照片（§3.6），寫入時失敗會留在暫存區、由復原補送
         ok, err = await asyncio.to_thread(storage.health_check, drive_root(config))
         if not ok:
             await notifier.notify_admin(
-                notify.msg_health_check_failed(f"開 session 健檢／{DEST_DRIVE_LABEL}", err or "未知錯誤")
+                notify.msg_health_check_failed(DEST_DRIVE_LABEL, err or "未知錯誤")
             )
     return session
 
@@ -310,16 +340,53 @@ async def _picker_fire(context: ContextTypes.DEFAULT_TYPE) -> None:
     await show_upload_picker(context, session)
 
 
-async def show_upload_picker(context: ContextTypes.DEFAULT_TYPE, session) -> None:
-    """（重新）發出「收到 N 張！要放進哪個資料夾？」；張數沒變就不重發。"""
+async def show_upload_picker(context: ContextTypes.DEFAULT_TYPE, session, back: bool = False) -> None:
+    """
+    （重新）發出「收到 N 張！要放進哪個資料夾？」；張數沒變就不重發。
+    已經選到一半時又有照片進來：只把目前這一步移到最下面，不打回一開始（12/26）——
+    原本會重置，接著打的「第一天」就變成建在最外層。
+    """
     if session.picker_message_id is not None and session.picker_shown_count == session.received_count:
         return
-    await _delete_message_safe(context, session.telegram_id, session.picker_message_id)
-    sent = await folder_picker.show_picker(
-        context, session.telegram_id, folder_picker.MODE_UPLOAD, notify.user_msg_picker(session.received_count)
-    )
-    session.picker_message_id = sent.message_id if sent is not None else None
+    # picker_message_id 是 None＝這一批還沒出現過畫面，user_data 裡的進度是上一批（逾時清掉）留下的
+    if (session.picker_message_id is not None and folder_picker.in_progress(context)
+            and folder_picker.current_mode(context) == folder_picker.MODE_UPLOAD):
+        await folder_picker.resend(context, session.telegram_id)
+    else:
+        await folder_picker.show_picker(
+            context, session.telegram_id, folder_picker.MODE_UPLOAD, notify.user_msg_picker(session.received_count),
+            move=not back,  # 按「回到一開始」回來的：前面選過的要留著看得到
+        )
     session.picker_shown_count = session.received_count
+
+
+def remember_picker_message(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, mode: str, message_id: int) -> None:
+    """選資料夾畫面換了一則：記到批次上，提醒、清除時才刪得到對的那一則。"""
+    session = _services(context)[3].get(telegram_id)
+    if mode == folder_picker.MODE_UPLOAD and session is not None:
+        session.picker_message_id = message_id
+
+
+async def reshow_picker(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, mode: str) -> None:
+    """↩️ 回到一開始。"""
+    if mode == folder_picker.MODE_CORRECTION:
+        await folder_picker.show_picker(context, telegram_id, mode, notify.user_msg_correction_picker())
+        return
+    session = _services(context)[3].get(telegram_id)
+    if session is not None and session.stage == STAGE_AWAITING_FOLDER:
+        session.touch()
+        session.picker_shown_count = -1
+        await show_upload_picker(context, session, back=True)
+
+
+async def answer_stale_picker(context: ContextTypes.DEFAULT_TYPE, telegram_id: int) -> None:
+    """按到已經用不到的選資料夾按鈕：一定給個交代，不可以完全沒反應。"""
+    session = _services(context)[3].get(telegram_id)
+    if session is not None and session.stage == STAGE_AWAITING_FOLDER:
+        await reshow_picker(context, telegram_id, folder_picker.MODE_UPLOAD)  # 機器人重開過
+    elif session is None:
+        await _safe_send(context, telegram_id, notify.user_msg_picker_expired())
+    # 有批次而且已經選好：剛按過、手快多按一下，不用再吵
 
 
 def picker_still_wanted(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, mode: str) -> bool:
@@ -612,7 +679,10 @@ async def _copy_and_account(context: ContextTypes.DEFAULT_TYPE, session, chunk: 
             rf.copied = True
         session.stored_count += len(chunk)
     else:
-        session.pending_retry_files.extend(chunk)
+        # 只重試沒存進去的。整批重來的話，已經存好的會在 Drive 多出一份 _(2)（12/26）
+        failed = [rf for rf in chunk if not rf.copied and rf.file_id not in session.duplicate_files]
+        session.pending_retry_files.extend(failed)
+        session.stored_count += len(chunk) - len(failed)
     return ok
 
 
@@ -694,15 +764,18 @@ async def _copy_chunk_to_destinations(context: ContextTypes.DEFAULT_TYPE, sessio
 
         ok = all(r.success for r in results)
         chunk_ok_labels[label] = ok
-        if ok:
-            # 存 (file_id, 實際寫入路徑) 配對，而非只存路徑：日後（如「這批傳錯了」）
-            # 需要反查某個已寫入檔案對應的 file_id 時，才不必依賴容易被重試打亂的順序去猜。
-            outcome.written_paths.extend((rf.file_id, r.dest_path) for rf, r in zip(to_copy, results))
-        else:
+        # 存 (file_id, 實際寫入路徑) 配對，而非只存路徑：日後（如「這批傳錯了」）
+        # 需要反查某個已寫入檔案對應的 file_id 時，才不必依賴容易被重試打亂的順序去猜。
+        # 同一小批裡有人失敗，已經存好的也要記下來。
+        for rf, r in zip(to_copy, results):
+            if r.success:
+                outcome.written_paths.append((rf.file_id, r.dest_path))
+                rf.copied = True
+        if not ok:
             outcome.failed = True
             outcome.error = next((r.error for r in results if not r.success), "未知錯誤")
             await notifier.notify_admin(
-                notify.msg_write_failure(session.name, session.folder, label, outcome.error)
+                notify.msg_write_failure(session.name, session.folder, sum(not r.success for r in results), outcome.error)
             )
 
         index_rows_by_label[label] = list(zip(to_copy, actual_filenames))
@@ -717,13 +790,12 @@ async def _copy_chunk_to_destinations(context: ContextTypes.DEFAULT_TYPE, sessio
     await _write_record_safe(context, "照片索引 file_index.csv", logs.log_file_index_batch, index_rows)
 
     chunk_fully_ok = all(chunk_ok_labels.values())
-    if chunk_fully_ok:
-        for rf in chunk:
-            # 被判定為重複、正等使用者決定的照片，暫存檔要留著——使用者可能回答
-            # 「還是存一份」，那時得從暫存區複製過去。
-            if rf.file_id in session.duplicate_files:
-                continue
-            await _safe_delete_temp(rf.temp_path, Path(config.TEMP_DIR))
+    for rf in chunk:
+        # 被判定為重複、正等使用者決定的照片，暫存檔要留著——使用者可能回答
+        # 「還是存一份」，那時得從暫存區複製過去。沒存進去的也要留著。
+        if rf.file_id in session.duplicate_files or not (chunk_fully_ok or rf.copied):
+            continue
+        await _safe_delete_temp(rf.temp_path, Path(config.TEMP_DIR))
     return chunk_fully_ok
 
 
@@ -1078,7 +1150,7 @@ async def _discard_pending(context: ContextTypes.DEFAULT_TYPE, session, by_user:
     if job_queue is not None:
         for job in job_queue.get_jobs_by_name(_picker_job_name(telegram_id)):
             job.schedule_removal()
-    await _delete_message_safe(context, telegram_id, session.picker_message_id)
+    await remove_buttons(context, telegram_id, session.picker_message_id)
     await _safe_delete_temp(session.temp_dir, Path(config.TEMP_DIR))
     sessions.clear(telegram_id)
 
@@ -1107,6 +1179,7 @@ async def handle_pending_keep(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     if session.stage != STAGE_AWAITING_FOLDER:
         return
+    await note_choice(query, context, update.effective_user.id, "📥 還要上傳")
     session.touch()
     session.reminded_at = None
     session.picker_shown_count = -1  # 強制重發到對話最下面
@@ -1126,6 +1199,7 @@ async def handle_pending_drop(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     if session.stage != STAGE_AWAITING_FOLDER:
         return
+    await note_choice(query, context, update.effective_user.id, "❌ 不用存")
     folder_picker.clear(context)
     count = await _discard_pending(context, session, by_user=True)
     await _reply_to_query(query, context, notify.user_msg_pending_dropped(count))
@@ -1241,13 +1315,8 @@ async def _finalize_upload(context: ContextTypes.DEFAULT_TYPE, session, timed_ou
         )
 
     dest_targets = _destination_targets(config, session.folder)
-    all_chunk_failures: list = list(session.pending_retry_files)
-    session.pending_retry_files = []
-
     for chunk in chunk_files(remainder, config.BATCH_SIZE):
-        ok = await _copy_and_account(context, session, chunk)
-        if not ok:
-            all_chunk_failures.extend(chunk)
+        await _copy_and_account(context, session, chunk)
         processed = session.stored_count
         if progress_message is not None:
             try:
@@ -1256,6 +1325,8 @@ async def _finalize_upload(context: ContextTypes.DEFAULT_TYPE, session, timed_ou
                 pass
 
     # 批次後重試（§6.3.2）
+    all_chunk_failures: list = list(session.pending_retry_files)
+    session.pending_retry_files = []
     if config.RETRY_AFTER_BATCH and all_chunk_failures:
         for label, dest_dir in dest_targets.items():
             outcome = session.destinations[label]
@@ -1269,16 +1340,17 @@ async def _finalize_upload(context: ContextTypes.DEFAULT_TYPE, session, timed_ou
                     )
 
                 retry_results.append(await asyncio.to_thread(_do_copy))
-            if all(r.success for r in retry_results):
-                outcome.failed = False
-                outcome.written_paths.extend(
-                    (rf.file_id, r.dest_path) for rf, r in zip(all_chunk_failures, retry_results)
-                )
+            outcome.failed = not all(r.success for r in retry_results)
+            for rf, r in zip(all_chunk_failures, retry_results):
+                if r.success:
+                    outcome.written_paths.append((rf.file_id, r.dest_path))
+                    rf.copied = True
+                    await _safe_delete_temp(rf.temp_path, Path(config.TEMP_DIR))
 
     overall_ok = all(not o.failed for o in session.destinations.values())
+    if not overall_ok:
+        await _notify_still_failed(context, session, sum(not rf.copied for rf in all_chunk_failures))
     if overall_ok:
-        for rf in all_chunk_failures:
-            await _safe_delete_temp(rf.temp_path, Path(config.TEMP_DIR))
         # 有待決的重複照片時，整個暫存子夾要留著——那些照片的檔案還在裡面，
         # 使用者可能回答「還是存一份」，那時得從這裡複製過去。
         # 暫存夾改由 _decide_pending_duplicates 在使用者回答（或逾時）後清除。
@@ -1311,6 +1383,15 @@ async def _finalize_upload(context: ContextTypes.DEFAULT_TYPE, session, timed_ou
     await _complete_upload(context, session, timed_out=timed_out)
 
 
+async def _notify_still_failed(context: ContextTypes.DEFAULT_TYPE, session, count: int) -> None:
+    """重試完還是存不進去：一定要讓管理員知道最後結果，以及接下來要做什麼。"""
+    _, notifier, _, _, _ = _services(context)
+    error = next((o.error for o in session.destinations.values() if o.failed), None)
+    await notifier.notify_admin(
+        notify.msg_write_still_failed(session.name, session.folder, count, error or "未知錯誤")
+    )
+
+
 async def _complete_upload(context: ContextTypes.DEFAULT_TYPE, session, timed_out: bool) -> None:
     """
     發出收尾宣告：完成訊息、upload_log、記住這批（供「這批傳錯了」）。
@@ -1326,13 +1407,14 @@ async def _complete_upload(context: ContextTypes.DEFAULT_TYPE, session, timed_ou
     overall_ok = all(not o.failed for o in session.destinations.values())
     # 實際存進相簿的張數＝已下載的，扣掉最後決定不存的重複照片
     skipped = len(getattr(session, "skipped_duplicates", ()) or ())
-    stored_now = max(0, total - skipped)
+    # 一律以真的寫進資料夾的為準，不用「收到幾張扣掉幾張」去推算
+    stored_now = sum(len(o.written_paths) for o in session.destinations.values())
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     await _write_record_safe(
         context, "上傳紀錄 upload_log.csv", logs.log_upload,
         now_str, session.name, telegram_id, session.folder, dest_label_text, stored_now,
-        "成功" if overall_ok else "部分失敗",
+        ("成功" if stored_now or not skipped else "已經有了，沒有重複存") if overall_ok else "部分失敗",
     )
     await _write_record_safe(
         context, "最近使用的資料夾", members.push_recent_folder,
@@ -1340,14 +1422,23 @@ async def _complete_upload(context: ContextTypes.DEFAULT_TYPE, session, timed_ou
     )
 
     if overall_ok:
-        text = notify.user_msg_done(stored_now, session.folder, dest_label_text,
-                                    skipped_count=skipped)
-        text += "\n" + notify.user_msg_cloud_note()
+        existing = session.existing_paths if skipped else {}
+        if stored_now or not skipped:
+            text = notify.user_msg_done(stored_now, session.folder, dest_label_text,
+                                        skipped_count=skipped)
+            text += "\n" + notify.user_msg_cloud_note()
+        else:
+            text = notify.user_msg_all_existing(skipped, session.folder)
         if failed_downloads:
             text += "\n" + notify.user_msg_download_failed_summary(len(failed_downloads))
-        await _safe_send(context, telegram_id, text, reply_markup=correction_keyboard())
+        # 一張都沒有（例如全部沒收到）就沒有東西可以改放，不給按鈕
+        can_correct = any(o.written_paths for o in session.destinations.values()) or any(existing.values())
+        sent = await _safe_send(context, telegram_id, text,
+                                reply_markup=correction_keyboard() if can_correct else None)
         await notifier.notify_admin(
             notify.msg_upload_success(session.name, session.folder, stored_now, dest_label_text)
+            if stored_now or not skipped
+            else notify.msg_upload_all_existing(session.name, session.folder, skipped)
         )
 
         completed = CompletedBatch(
@@ -1357,16 +1448,32 @@ async def _complete_upload(context: ContextTypes.DEFAULT_TYPE, session, timed_ou
             files=session.files,
             written_paths={label: o.written_paths for label, o in session.destinations.items()},
             completed_at=datetime.now(),
+            existing_paths=existing,
         )
-        sessions.set_last_batch(completed)
+        if can_correct:
+            sessions.set_last_batch(completed)
+            sessions.bind_batch_message(completed, getattr(sent, "message_id", None))
     else:
-        msg = notify.user_msg_partial_pending()
+        msg = notify.user_msg_partial_pending(stored_now, max(0, total - skipped - stored_now), session.folder)
         if failed_downloads:
             msg += "\n" + notify.user_msg_download_failed_summary(len(failed_downloads))
         await _safe_send(context, telegram_id, msg)
 
     if timed_out and session.received_count > 0:
         await _safe_send(context, telegram_id, "⏱️ 太久沒有動作，已自動幫你把剛剛收到的照片處理完成")
+
+
+def _find_existing(files: list, dest_targets: dict) -> dict:
+    """這些重複照片在資料夾裡原本的那一份在哪裡：dest_label -> [(file_id, 路徑)]。"""
+    out = {}
+    for label, dest_dir in dest_targets.items():
+        index = storage.index_existing(dest_dir)
+        for rf in files:
+            size = rf.temp_path.stat().st_size if rf.temp_path and rf.temp_path.exists() else None
+            path = index.get((_dup_key(rf), size))
+            if path is not None:
+                out.setdefault(label, []).append((rf.file_id, path))
+    return out
 
 
 async def _ask_about_duplicates(context: ContextTypes.DEFAULT_TYPE, session, timed_out: bool = False) -> None:
@@ -1384,6 +1491,10 @@ async def _ask_about_duplicates(context: ContextTypes.DEFAULT_TYPE, session, tim
         await _complete_upload(context, session, timed_out=timed_out)
         return
 
+    # 趁暫存檔還在（要看大小），記下它們在資料夾裡原本的那一份
+    session.existing_paths = await asyncio.to_thread(
+        _find_existing, files, _destination_targets(config, session.folder)
+    )
     pending = PendingDuplicates(
         telegram_id=telegram_id,
         name=session.name,
@@ -1416,6 +1527,7 @@ async def handle_duplicate_copy(update: Update, context: ContextTypes.DEFAULT_TY
         return
     pending.decided = True
     sessions.clear_pending_duplicates(telegram_id)
+    await note_choice(query, context, telegram_id, "✅ 要，還是存一份")
 
     # 立刻回覆一句，複製可能要跑一陣子（重試、多目的地）——沒有這句的話，
     # 使用者按下按鈕到完成訊息出現之間完全沒反應，正是本專案一路在修的問題。
@@ -1457,11 +1569,16 @@ async def handle_duplicate_copy(update: Update, context: ContextTypes.DEFAULT_TY
         for label, outcome in holder.destinations.items():
             target = pending.session.destinations.setdefault(label, DestinationOutcome(label=label))
             target.written_paths.extend(outcome.written_paths)
+            if outcome.failed:
+                target.failed, target.error = True, outcome.error
         pending.session.skipped_duplicates = []
 
-    await notifier.notify_admin(
-        notify.msg_duplicates_for_admin(pending.name, pending.folder, pending.count)
-    )
+    if cleanup_rows:
+        await notifier.notify_admin(
+            notify.msg_duplicates_for_admin(pending.name, pending.folder, len(cleanup_rows))
+        )
+    if not ok:
+        await _notify_still_failed(context, holder, len(pending.files) - len(cleanup_rows))
     if pending.session is not None:
         await _complete_upload(context, pending.session, timed_out=pending.timed_out)
 
@@ -1477,6 +1594,7 @@ async def handle_duplicate_skip(update: Update, context: ContextTypes.DEFAULT_TY
         return
     pending.decided = True
     sessions.clear_pending_duplicates(telegram_id)
+    await note_choice(query, context, telegram_id, "❌ 不用了，跳過")
     await _discard_pending_duplicates(context, pending)
     if pending.session is not None:
         pending.session.skipped_duplicates = list(pending.files)
@@ -1494,7 +1612,9 @@ async def _discard_pending_duplicates(context: ContextTypes.DEFAULT_TYPE, pendin
     temp_root = Path(config.TEMP_DIR)
     for rf in pending.files:
         await _safe_delete_temp(rf.temp_path, temp_root)
-    if pending.temp_dir is not None:
+    # 同一批還有照片存不進去時，它們就在這個子夾裡等著補存，整個清掉照片就沒了（12/26）
+    still_failed = pending.session is not None and any(o.failed for o in pending.session.destinations.values())
+    if pending.temp_dir is not None and not still_failed:
         await _safe_delete_temp(pending.temp_dir, temp_root)
 
 
@@ -1578,6 +1698,7 @@ async def handle_restart_confirm(update: Update, context: ContextTypes.DEFAULT_T
 
     sessions.clear(telegram_id)
     folder_picker.clear(context)
+    await folder_picker.close_screen(context, telegram_id, choice="🔄 重新開始")
     await _log_step(context, telegram_id, session.name, "重新開始")
     await _activate_queued(context, session)
     # 順手清掉可能還留在畫面下方的舊常駐按鈕（功能已移進 ☰ 選單，見 §6.1），
@@ -1605,7 +1726,7 @@ async def handle_restart_cancel(update: Update, context: ContextTypes.DEFAULT_TY
     session.enter_stage(previous)
 
     if previous == STAGE_AWAITING_FOLDER:
-        session.picker_message_id = None  # 強制重發一次選資料夾畫面
+        session.picker_shown_count = -1  # 強制重發一次選資料夾畫面
         await show_upload_picker(context, session)
         return
 
@@ -1617,6 +1738,12 @@ async def handle_restart_cancel(update: Update, context: ContextTypes.DEFAULT_TY
 def _clear_correction_flag(context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data[AWAITING_CORRECTION_FLAG] = False
     context.user_data.pop(CORRECTION_FLAG_AT, None)
+    context.user_data.pop(CORRECTION_BATCH, None)
+
+
+def correction_batch(context: ContextTypes.DEFAULT_TYPE, telegram_id: int):
+    """正在更正的是哪一批（按了哪一則訊息的按鈕，就是那一批）。"""
+    return context.user_data.get(CORRECTION_BATCH) or _services(context)[3].get_last_batch(telegram_id)
 
 
 def _correction_flag_active(context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -1651,7 +1778,7 @@ async def handle_correction_button(update: Update, context: ContextTypes.DEFAULT
     await _safe_answer(query)
     members, _, _, sessions, _ = _services(context)
     telegram_id = update.effective_user.id
-    batch = sessions.get_last_batch(telegram_id)
+    batch = sessions.get_batch_for_message(telegram_id, getattr(query.message, "message_id", None))
     if batch is None:
         # 批次紀錄已被回收（§7 的記憶體回收），或程式重啟過。按鈕還在，但程式
         # 已無從得知那批照片是哪些——要講清楚，不能無聲無息什麼都不做，
@@ -1659,18 +1786,20 @@ async def handle_correction_button(update: Update, context: ContextTypes.DEFAULT
         await _reply_to_query(query, context, notify.user_msg_batch_expired())
         return
     if batch.corrected:
-        return  # 重複點擊一律忽略（§6.3）
+        await _reply_to_query(query, context, notify.user_msg_already_corrected())
+        return
+    context.user_data[CORRECTION_BATCH] = batch
     context.user_data[AWAITING_CORRECTION_FLAG] = True
     context.user_data[CORRECTION_FLAG_AT] = datetime.now()
     # 新資料夾也用選資料夾畫面（V2 O8）：最近 5 個、搜尋、新建
     await folder_picker.show_picker(
-        context, telegram_id, folder_picker.MODE_CORRECTION, "這批要改放到哪個資料夾？"
+        context, telegram_id, folder_picker.MODE_CORRECTION, notify.user_msg_correction_picker()
     )
 
 
 async def finish_correction_pick(update: Update, context: ContextTypes.DEFAULT_TYPE, folder: str) -> None:
     """選資料夾畫面在更正模式下選好了資料夾。"""
-    batch = _services(context)[3].get_last_batch(update.effective_user.id)
+    batch = correction_batch(context, update.effective_user.id)
     if batch is not None and batch.folder == folder:
         # 11/08 實測：選到原本的資料夾會在同一個資料夾多複製一份 _(2)，再把原檔列進待清理清單。擋下來重選。
         await folder_picker.show_picker(
@@ -1683,10 +1812,10 @@ async def finish_correction_pick(update: Update, context: ContextTypes.DEFAULT_T
     # query.message 可能是超過 48 小時的 InaccessibleMessage（沒有 reply_text），
     # 傳 None 讓 _apply_correction 走 chat_id 直送的路徑。
     msg = getattr(query, "message", None)
-    await _apply_correction(update, context, folder, message=msg if hasattr(msg, "reply_text") else None)
+    await _apply_correction(update, context, folder, batch, message=msg if hasattr(msg, "reply_text") else None)
 
 
-async def _apply_correction(update: Update, context: ContextTypes.DEFAULT_TYPE, new_folder: str, message=None) -> None:
+async def _apply_correction(update: Update, context: ContextTypes.DEFAULT_TYPE, new_folder: str, batch, message=None) -> None:
     """
     受理「這批傳錯了」的新資料夾輸入。**只做受理與回覆，實際搬移交給背景**（§3.1）。
 
@@ -1694,10 +1823,8 @@ async def _apply_correction(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     100 張「兩邊都存」＝ 200 次網芳複製期間，bot 對所有人完全沒反應——按鈕點了
     沒用、別人傳照片也不會被處理。這正是 v3 重構要根除的問題，更正流程漏掉了。
     """
-    _, _, _, sessions, _ = _services(context)
     telegram_id = update.effective_user.id
     message = message or update.effective_message
-    batch = sessions.get_last_batch(telegram_id)
     if batch is None or batch.corrected or not new_folder:
         return
     batch.corrected = True  # 首次生效後立即失效，避免重複複製（§6.3）
@@ -1714,7 +1841,12 @@ async def _apply_correction(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
 
 async def _run_correction(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, batch, new_folder: str, message) -> None:
-    """實際把這批照片複製到新資料夾（背景執行，含進度條與寫入節流）。"""
+    """
+    實際把這批照片複製到新資料夾（背景執行，含進度條與寫入節流）。
+
+    **整批一起轉**：當初因為資料夾本來就有、沒有重複存的那幾張也要過去（從原本那一份複製），
+    但原本那一份是更早以前放的，不列進待清理清單。新資料夾本來就有的不再多存一份。
+    """
     members, notifier, config, sessions, logs = _services(context)
 
     uploader = members.get(telegram_id)
@@ -1735,6 +1867,18 @@ async def _run_correction(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, 
         for file_id, old_path in pairs:
             by_photo.setdefault(file_id, []).append((label, Path(old_path)))
 
+    for label, pairs in batch.existing_paths.items():
+        for file_id, old_path in pairs:
+            by_photo.setdefault(file_id, []).append((label, Path(old_path)))
+    written = {Path(p) for pairs in batch.written_paths.values() for _fid, p in pairs}
+    kept: set = set()          # 更早以前就在舊資料夾的，複製過去但不列清理
+    already_ids: set = set()   # 新資料夾本來就有的
+    placed: dict = {}          # (目的地, 舊路徑) → 新路徑；同一批裡兩張一樣的指到同一份時不重複複製
+    target_index = {
+        label: await asyncio.to_thread(storage.index_existing, root / new_folder) for label, root in roots.items()
+    }
+    new_existing_paths: dict = {}
+
     all_file_ids = set(by_photo)
     failed_file_ids: set = set()
     # 新位置的 (file_id, 路徑) 配對，用來把「最近一批」改指向新資料夾——
@@ -1751,6 +1895,27 @@ async def _run_correction(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, 
     for done, (file_id, targets) in enumerate(by_photo.items(), start=1):
         for label, old_path in targets:
             new_dir = roots[label] / new_folder
+            if (label, old_path) in placed:
+                new_existing_paths.setdefault(label, []).append((file_id, placed[(label, old_path)]))
+                continue
+
+            def _there(old_path=old_path, label=label):
+                try:
+                    return target_index[label].get((storage.existing_key(old_path.name), old_path.stat().st_size))
+                except OSError:
+                    return None  # 舊的那份看不到：照常複製，失敗會記下來
+
+            there = await asyncio.to_thread(_there)
+            if there is not None:
+                already_ids.add(file_id)
+                placed[(label, old_path)] = there
+                new_existing_paths.setdefault(label, []).append((file_id, there))
+                if old_path in written:
+                    cleanup_rows.append((now_str, uploader_name, telegram_id, "傳錯更正",
+                                          str(old_path.parent), old_path.name, f"「{new_folder}」本來就有"))
+                else:
+                    kept.add(old_path)
+                continue
 
             try:
                 await context.bot.send_chat_action(chat_id=telegram_id, action=ChatAction.UPLOAD_PHOTO)
@@ -1768,8 +1933,12 @@ async def _run_correction(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, 
             if result.success:
                 # 第 2 欄是「上傳者」，必須填姓名——v2 誤填成目的地標籤，害管理員
                 # 無法依人篩選待清理清單（規格書 §10B）。
-                cleanup_rows.append((now_str, uploader_name, telegram_id, "傳錯更正",
-                                      str(old_path.parent), old_path.name, f"已改放至「{new_folder}」"))
+                if old_path in written:
+                    cleanup_rows.append((now_str, uploader_name, telegram_id, "傳錯更正",
+                                          str(old_path.parent), old_path.name, f"已改放至「{new_folder}」"))
+                else:
+                    kept.add(old_path)
+                placed[(label, old_path)] = result.dest_path
                 new_written_paths.setdefault(label, []).append((file_id, result.dest_path))
             else:
                 failed_file_ids.add(file_id)
@@ -1799,21 +1968,26 @@ async def _run_correction(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, 
     # 把「最近一批」改指向新位置。這樣搬到 B 之後才發現 B 也不對時，還能再搬到 C；
     # 也讓下面完成訊息上的「↩️ 這批傳錯了」真的可用——若沿用舊批次，它的
     # corrected 已是 True，點下去會完全沒反應，比沒有按鈕更糟。
-    if new_written_paths:
-        sessions.set_last_batch(CompletedBatch(
+    moved = None
+    if new_written_paths or new_existing_paths:
+        moved = CompletedBatch(
             telegram_id=telegram_id,
             folder=new_folder,
             destination_label=batch.destination_label,
             files=batch.files,
             written_paths=new_written_paths,
             completed_at=datetime.now(),
-        ))
+            existing_paths=new_existing_paths,
+        )
+        sessions.set_last_batch(moved)
 
-    done_text = notify.user_msg_correction_done(total_moved, new_folder)
+    done_text = notify.user_msg_correction_done(total_moved, new_folder, len(already_ids), len(failed_file_ids))
     if message is not None:
-        await message.reply_text(done_text, reply_markup=correction_keyboard())
+        sent = await message.reply_text(done_text, reply_markup=correction_keyboard())
     else:
-        await _safe_send(context, telegram_id, done_text, reply_markup=correction_keyboard())
+        sent = await _safe_send(context, telegram_id, done_text, reply_markup=correction_keyboard())
+    if moved is not None:
+        sessions.bind_batch_message(moved, getattr(sent, "message_id", None))
     await _write_record_safe(
         context, "最近使用的資料夾", members.push_recent_folder,
         telegram_id, new_folder, None, _cfg(config, "RECENT_FOLDERS_COUNT"),
@@ -1829,5 +2003,6 @@ async def _run_correction(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, 
         f"{batch.folder} → {new_folder}", batch.destination_label, total_moved, "傳錯更正",
     )
     await notifier.notify_admin(
-        notify.msg_correction(uploader_name, batch.folder, new_folder, total_moved)
+        notify.msg_correction(uploader_name, batch.folder, new_folder, total_moved, len(cleanup_rows), len(kept),
+                              len(failed_file_ids))
     )

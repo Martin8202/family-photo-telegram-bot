@@ -33,12 +33,16 @@ CB_FP_PICK_PREFIX = "fp:pick:"
 CB_FP_SEARCH = "fp:search"
 CB_FP_NEW = "fp:new"
 CB_FP_CREATE = "fp:create"
-CB_FP_RETYPE = "fp:retype"
 CB_FP_ADD_DATE = "fp:adddate"
 CB_FP_NO_DATE = "fp:nodate"
-CB_FP_SUB = "fp:sub"                 # 📂 建在某個資料夾裡
+CB_FP_SUB = "fp:sub"                 # ↩️ 換別的資料夾
 CB_FP_PARENT_PREFIX = "fp:parent:"   # 選了上層資料夾（帶編號）
 CB_FP_NEW_PARENT = "fp:newparent"    # 上層也是新的
+CB_FP_HERE = "fp:here"               # 開新資料夾：照片放在此資料夾
+CB_FP_WITH_SUB = "fp:withsub"        # 開新資料夾：要建立子資料夾
+CB_FP_INTO_OLD = "fp:intoold"        # 加到以前資料夾內：這個資料夾裡面原本有的子資料夾
+CB_FP_BACK = "fp:back"               # 回到選資料夾的第一個畫面
+CB_FP_ELSEWHERE = "fp:elsewhere"     # 把剛打的新資料夾開在別的資料夾裡
 
 
 def register_keyboard() -> InlineKeyboardMarkup:
@@ -67,65 +71,97 @@ def clear_persistent_keyboard() -> ReplyKeyboardRemove:
 
 def picker_keyboard(labels: list[str], with_restart_button: bool) -> InlineKeyboardMarkup:
     """
-    選資料夾畫面（V2 §3.1）：最近 5 個 → 🔍 找資料夾／建新的 →（上傳時）🔄 重新開始。
-    11/08 實測後拿掉「➕ 新的資料夾」：打字一律先搜尋，找不到再從結果新建，不用分兩個入口。
-    CB_FP_NEW 仍保留處理，舊訊息上的按鈕被點到時不會沒反應。
+    選資料夾畫面（V2 §3.1）：最近 5 個 → 🔍 找以前的 → ➕ 開新的 →（上傳時）🔄 重新開始。
+    11/08 曾拿掉「➕ 新的資料夾」（按了還是變成搜尋，重複）；12/26 加回來：第一次傳一趟旅行的人
+    想的是「開新的」，不會去點「建在某個資料夾裡」。現在按了會再問照片怎麼放（new_place_keyboard）。
     """
     rows = [[InlineKeyboardButton(label, callback_data=f"{CB_FP_PICK_PREFIX}{i}")] for i, label in enumerate(labels)]
-    rows.append([InlineKeyboardButton("🔍 找資料夾／建新的", callback_data=CB_FP_SEARCH)])
-    rows.append([InlineKeyboardButton("📂 建在某個資料夾裡", callback_data=CB_FP_SUB)])
+    rows.append([InlineKeyboardButton("🔍 找以前的資料夾", callback_data=CB_FP_SEARCH)])
+    rows.append([InlineKeyboardButton("➕ 開新的資料夾", callback_data=CB_FP_NEW)])
     if with_restart_button:
         rows.append(restart_row())
     return InlineKeyboardMarkup(rows)
 
 
-def search_results_keyboard(labels: list[str], new_label, with_restart_button: bool) -> InlineKeyboardMarkup:
+def back_row() -> list:
     """
-    搜尋結果（V2 §3.3）：相近資料夾，最後一顆是「➕ 都不是，新建」（名稱不合規則時不給）。
+    第一個畫面以外的每一步都有這顆（12/26 扮演家人實測：點錯了沒有路可以回頭）。
+    🔄 重新開始只留在第一個畫面：它會丟掉整批照片，放在這裡容易被當成「回上一步」。
+    """
+    return [InlineKeyboardButton("↩️ 回到一開始", callback_data=CB_FP_BACK)]
+
+
+def back_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([back_row()])
+
+
+def _pick_rows(labels: list[str]) -> list:
+    return [[InlineKeyboardButton(label, callback_data=f"{CB_FP_PICK_PREFIX}{i}")] for i, label in enumerate(labels)]
+
+
+def search_results_keyboard(labels: list[str], new_label) -> InlineKeyboardMarkup:
+    """
+    搜尋結果（V2 §3.3）：相近資料夾，再來是「➕ 都不是，新建」（名稱不合規則時不給）。
     new_label 是帶引號的顯示文字，例如「金門」或「行程」（在「照片」裡的「金門」裡）。
     """
-    rows = [[InlineKeyboardButton(label, callback_data=f"{CB_FP_PICK_PREFIX}{i}")] for i, label in enumerate(labels)]
+    rows = _pick_rows(labels)
     if new_label:
         rows.append([InlineKeyboardButton(f"➕ 都不是，新建{new_label}", callback_data=CB_FP_CREATE)])
-    if with_restart_button:
-        rows.append(restart_row())
-    return InlineKeyboardMarkup(rows)
+    return InlineKeyboardMarkup(rows + [back_row()])
 
 
-def search_none_keyboard(new_label, with_restart_button: bool) -> InlineKeyboardMarkup:
-    rows = []
-    if new_label:
-        rows.append([InlineKeyboardButton(f"✅ 新建{new_label}", callback_data=CB_FP_CREATE)])
-    rows.append([InlineKeyboardButton("✏️ 重打", callback_data=CB_FP_RETYPE)])
-    if with_restart_button:
-        rows.append(restart_row())
-    return InlineKeyboardMarkup(rows)
+def search_none_keyboard(new_label) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(f"✅ 新建{new_label}", callback_data=CB_FP_CREATE)]] if new_label else []
+    return InlineKeyboardMarkup(rows + [back_row()])
 
 
-def parent_keyboard(labels: list[str], with_restart_button: bool, new_parent=None) -> InlineKeyboardMarkup:
-    """「📂 建在某個資料夾裡」第一步：選上層資料夾（只有第 1 層）；打的名稱不存在時可以新建上層。"""
+def place_keyboard(is_new: bool, is_day: bool) -> InlineKeyboardMarkup:
+    """
+    選好或打好一個資料夾後：照片要怎麼放，都是三個選項（12/26 使用者定）。
+    新的裡面一定還沒有東西，所以第三個給「↪️ 放進別的資料夾裡」；
+    以前的才給「📂 加到以前資料夾內」。名稱像「第五天」時，放進旅行裡排第一個。
+    """
+    here = [InlineKeyboardButton("📥 放在此資料夾", callback_data=CB_FP_HERE)]
+    sub = [InlineKeyboardButton("🗂️ 要建立子資料夾", callback_data=CB_FP_WITH_SUB)]
+    old = [InlineKeyboardButton("📂 加到以前資料夾內", callback_data=CB_FP_INTO_OLD)]
+    elsewhere = [InlineKeyboardButton("↪️ 放進別的資料夾裡", callback_data=CB_FP_ELSEWHERE)]
+    if not is_new:
+        rows = [here, sub, old]
+    elif is_day:
+        rows = [elsewhere, here, sub]
+    else:
+        rows = [here, sub, elsewhere]
+    return InlineKeyboardMarkup(rows + [back_row()])
+
+
+def parent_keyboard(labels: list[str], new_parent=None) -> InlineKeyboardMarkup:
+    """「↪️ 放進別的資料夾裡」：選要放進哪個（只有第 1 層）；打的名稱不存在時可以新建。"""
     rows = [[InlineKeyboardButton(label, callback_data=f"{CB_FP_PARENT_PREFIX}{i}")] for i, label in enumerate(labels)]
     if new_parent:
-        rows.append([InlineKeyboardButton(f"➕ 新建上層「{new_parent}」", callback_data=CB_FP_NEW_PARENT)])
-    if with_restart_button:
-        rows.append(restart_row())
-    return InlineKeyboardMarkup(rows)
+        rows.append([InlineKeyboardButton(f"➕ 新建「{new_parent}」再放進去", callback_data=CB_FP_NEW_PARENT)])
+    return InlineKeyboardMarkup(rows + [back_row()])
 
 
-def subfolder_keyboard(labels: list[str], with_restart_button: bool) -> InlineKeyboardMarkup:
-    """選好上層後：裡面已經有的資料夾（點了就放進去）＋換一個上層。要新建就直接打名稱。"""
-    rows = [[InlineKeyboardButton(label, callback_data=f"{CB_FP_PICK_PREFIX}{i}")] for i, label in enumerate(labels)]
-    rows.append([InlineKeyboardButton("↩️ 換一個上層資料夾", callback_data=CB_FP_SUB)])
-    if with_restart_button:
-        rows.append(restart_row())
-    return InlineKeyboardMarkup(rows)
+def old_subs_keyboard(labels: list[str]) -> InlineKeyboardMarkup:
+    """「📂 加到以前資料夾內」：這個資料夾裡面原本有的子資料夾，點了就放進去。"""
+    return InlineKeyboardMarkup(
+        _pick_rows(labels) + [[InlineKeyboardButton("↩️ 回上一步", callback_data=CB_FP_CREATE)]])
+
+
+def subfolder_keyboard(labels: list[str], new_name=None) -> InlineKeyboardMarkup:
+    """選好要放進哪個資料夾後：裡面已經有的（點了就放進去）＋換別的。前面打過名稱的給新建按鈕。"""
+    rows = _pick_rows(labels)
+    if new_name:
+        rows.append([InlineKeyboardButton(f"➕ 都不是，新建「{new_name}」", callback_data=CB_FP_CREATE)])
+    rows.append([InlineKeyboardButton("↩️ 換別的資料夾", callback_data=CB_FP_SUB)])
+    return InlineKeyboardMarkup(rows + [back_row()])
 
 
 def add_date_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[
         InlineKeyboardButton("📅 加今天的日期", callback_data=CB_FP_ADD_DATE),
         InlineKeyboardButton("不用", callback_data=CB_FP_NO_DATE),
-    ]])
+    ], back_row()])
 
 
 def in_session_keyboard(show_finish: bool = False) -> InlineKeyboardMarkup:

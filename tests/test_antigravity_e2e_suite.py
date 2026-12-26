@@ -81,6 +81,9 @@ class DummyBot:
     async def edit_message_text(self, chat_id: int, message_id: int, text: str, reply_markup=None):
         self.edited_messages.append({"chat_id": chat_id, "message_id": message_id, "text": text})
 
+    async def edit_message_reply_markup(self, chat_id: int, message_id: int, reply_markup=None):
+        self.edited_messages.append({"chat_id": chat_id, "message_id": message_id, "text": None})
+
     async def set_my_commands(self, commands, scope=None):
         self.commands_set = getattr(self, "commands_set", []) + [(commands, scope)]
 
@@ -629,18 +632,21 @@ async def _open_session(app, ctx, user, folder: str):
     return app.bot_data["sessions"].get(user.id)
 
 
-async def _press(app, ctx, user, data: str, msg_id: int = 90):
+async def _press(app, ctx, user, data: str, msg_id=None):
+    """按選資料夾畫面的按鈕；預設按目前那個畫面，給 msg_id 就是按別的（舊的）畫面。"""
+    if msg_id is None:
+        msg_id = ctx.user_data.get("picker_msg")
     m = DummyMessage(msg_id, "", user.id, app.bot)
     await folder_picker.handle_button(DummyUpdate(user, m, DummyCallbackQuery(data, user, m)), ctx)
 
 
 async def _type_new_folder(app, ctx, user, name: str, msg_id: int = 21):
-    """打字（＝搜尋）→ 按新建 →（名稱沒日期時）按「不用」。上傳與更正都適用。"""
+    """打字（＝搜尋）→ 按新建 → 放在此資料夾 →（名稱沒日期時）按「不用」。上傳與更正都適用。"""
     await upload.handle_folder_text(DummyUpdate(user, DummyMessage(msg_id, name, user.id, app.bot)), ctx)
-    for data in ("fp:create", "fp:nodate"):
+    for data in ("fp:create", "fp:here", "fp:nodate"):
         if ctx.user_data.get("picker") is None:
             break
-        await _press(app, ctx, user, data, msg_id + 1)
+        await _press(app, ctx, user, data)
 
 
 async def _send_photo(app, ctx, user, file_id: str, msg_id: int):
@@ -761,7 +767,7 @@ async def test_download_failure_is_recorded_not_silently_swallowed(env):
     assert index_rows[0]["目的地"] == "下載失敗"
     assert index_rows[0]["file_id"] == "broken_1", "file_id 必須保留，才能事後補救"
 
-    assert any("下載照片失敗" in m["text"] for m in app.bot.sent_messages if m["chat_id"] == 999999)
+    assert any("從 Telegram 收不下來" in m["text"] for m in app.bot.sent_messages if m["chat_id"] == 999999)
 
     # 收尾時要彙總告知使用者，而不是讓他以為都收到了
     await upload._finalize_upload(ctx, session, timed_out=False)
@@ -891,7 +897,7 @@ async def test_correction_offers_recent_folder_buttons(env):
     assert "restart" not in [cb for _, cb in buttons], "更正不是上傳中，不給重新開始"
 
     # 點下按鈕就直接完成更正，不需要打字
-    await _press(app, ctx, user, "fp:pick:0", 21)
+    await _press(app, ctx, user, "fp:pick:0")
     await drain_background_tasks(app)
     assert (nas_dir / "去年過年" / old_photo.name).exists()
     assert old_photo.exists(), "原位置的照片絕不刪除"
@@ -1190,9 +1196,8 @@ async def test_duplicate_user_chooses_to_skip(env):
     assert not temp_before.exists(), "暫存檔要清掉，不可一直佔空間"
     assert app.bot_data["sessions"].get_pending_duplicates(1035) is None
     # 選「不用」之後才發完成訊息，且張數已扣掉跳過的那些
-    done = [m["text"] for m in app.bot.sent_messages if m["chat_id"] == 1035 and "完成" in m["text"]]
-    assert done, "決定之後要發完成訊息"
-    assert "沒有重複存" in done[-1], "要交代有幾張依選擇沒存，不然使用者以為漏傳"
+    done = [m["text"] for m in app.bot.sent_messages if m["chat_id"] == 1035]
+    assert "這 1 張" in done[-1] and "沒有重複存" in done[-1], "要交代有幾張依選擇沒存，不然使用者以為漏傳"
 
 
 @pytest.mark.asyncio
@@ -1909,7 +1914,7 @@ async def test_correction_done_offers_buttons_and_allows_second_correction(env):
     assert batch.corrected is False, "新批次不可帶著舊的已更正旗標"
 
     # 第二次更正 B → C
-    m2 = DummyMessage(30, "", 1240, app.bot)
+    m2 = done["msg"]  # 按第一次更正完成那一則上的按鈕
     await upload.handle_correction_button(
         DummyUpdate(user, m2, DummyCallbackQuery("correction", user, m2)), ctx
     )

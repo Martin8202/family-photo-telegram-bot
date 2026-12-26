@@ -17,6 +17,7 @@ from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 
 from telegram import BotCommand, BotCommandScopeChat, Update
+from telegram.error import BadRequest, NetworkError
 from telegram.ext import (
     Application,
     CallbackContext,
@@ -63,11 +64,16 @@ LOG_DIR = Path(__file__).parent / "logs"
 #
 # 這不是「每 N 秒去問一次有沒有訊息」的空轉輪詢——getUpdates 送出後會**掛在
 # 那裡等**，Telegram 一有訊息就立刻回應。所以拉長等待時間**不會讓訊息變慢**，
-# 只是讓沒人使用時的請求數變少：10 秒改 50 秒，閒置時的請求量直接降為 1/5。
+# 只是讓沒人使用時的請求數變少（10 秒改 50 秒，閒置時請求量降為 1/5）。
+#
+# 2026-12-02 由 50 改 20：hn143 從 11 月下旬起常在等待途中收到 httpx.ReadError
+# （連線半路被切斷；Windows 同期沒有任何斷網紀錄，判斷是路由器／網路業者／
+# Telegram 端切掉等待中的連線）。縮短每次等待，降低被當成閒置連線切斷的機會。
+# 觀察一週：通知次數沒減少就改回 50。上限是 50（Telegram 約 50.2 秒一定回應）。
 #
 # PTB 會自動把 HTTP 的 read timeout 加上這個秒數（`Bot.get_updates` 內
 # `read_timeout = arg_read_timeout + timeout`），所以不必另外調整連線逾時。
-POLL_TIMEOUT_SEC = 50
+POLL_TIMEOUT_SEC = 20
 
 # 開機後 Google Drive 電腦版可能還沒把 G: 掛上：健檢失敗時每 30 秒重試，最多 5 分鐘（V2 §3.6）。
 # 等待期間不收訊息，Telegram 會先保留，等好了照常處理。
@@ -320,6 +326,7 @@ async def startup_recover_temp(app: Application) -> None:
             fail_count = 0
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
             index_rows = []
+            done_files = []
             for label, dest_dir in dest_targets.items():
                 for f in files:
                     # 復原時同樣套用檔名規則（EXIF 拍攝時間優先），與正常流程一致，
@@ -339,6 +346,7 @@ async def startup_recover_temp(app: Application) -> None:
                     index_rows.append((now_str, name, telegram_id, folder_name, label, actual_name, file_id))
                     if result.success:
                         success_count += 1
+                        done_files.append(f)
                     else:
                         fail_count += 1
 
@@ -349,12 +357,12 @@ async def startup_recover_temp(app: Application) -> None:
                     logger.exception("復原批次寫入 file_index 失敗，繼續處理其餘批次")
 
             all_ok = fail_count == 0
+            for f in done_files:  # 補好的先清掉；留著的話，下次重開會再存一份重複的
+                try:
+                    storage.safe_delete_in_temp(f, temp_root)
+                except storage.TempFenceViolation:
+                    pass
             if all_ok:
-                for f in files:
-                    try:
-                        storage.safe_delete_in_temp(f, temp_root)
-                    except storage.TempFenceViolation:
-                        pass
                 try:
                     storage.safe_delete_in_temp(session_dir, temp_root)
                 except storage.TempFenceViolation:
@@ -363,14 +371,15 @@ async def startup_recover_temp(app: Application) -> None:
                     logs.log_upload(now_str, name, telegram_id, folder_name, destination, len(files), "成功(復原)")
                 except Exception:
                     logger.exception("復原批次寫入 upload_log 失敗")
-                report_lines.append(f"{name}／{folder_name}：{len(files)} 張已補送成功")
+                report_lines.append(f"✅ {name}：{len(files)} 張已補存到{notify.folder_text(folder_name)}")
             else:
                 try:
-                    logs.log_upload(now_str, name, telegram_id, folder_name, destination, len(files), "部分失敗(復原)")
+                    logs.log_upload(now_str, name, telegram_id, folder_name, destination, success_count, "部分失敗(復原)")
                 except Exception:
                     logger.exception("復原批次寫入 upload_log 失敗")
                 report_lines.append(
-                    f"{name}／{folder_name}：{success_count} 成功／{fail_count} 失敗（保留暫存待人工處理）"
+                    f"🔴 {name}／{notify.folder_text(folder_name)}：補存了 {success_count} 張，還有 {fail_count} 張存不進去"
+                    "（留在暫存區，下次重開機器人會再試）"
                 )
 
     if report_lines:
@@ -394,6 +403,17 @@ async def periodic_timeout_check(context: ContextTypes.DEFAULT_TYPE) -> None:
         context.application.create_task(asyncio.to_thread(index.rescan))
 
 
+def is_polling_disconnect(update: object, context, err) -> bool:
+    """
+    背景等訊息（get_updates）時斷線：PTB 會自己重連，不是程式出錯（12/02 查明）。
+
+    處理家人訊息時（update 不是 None）、背景排程時（context.job）的網路錯誤不算，那是真的有事
+    沒做成；BadRequest 在 PTB 是 NetworkError 的子類別，但它是請求內容有錯，也不算。
+    """
+    return (update is None and getattr(context, "job", None) is None
+            and isinstance(err, NetworkError) and not isinstance(err, BadRequest))
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     全域錯誤處理（規格書 §17）：接住所有沒被個別 handler 攔下的例外。
@@ -407,8 +427,11 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.error("未處理的例外", exc_info=err)
     notifier: Notifier = context.application.bot_data.get("notifier")
     if notifier is not None:
-        where = type(update).__name__ if update is not None else "unknown"
-        await notifier.notify_admin(notify.msg_unhandled_error(where, type(err).__name__, str(err)))
+        if is_polling_disconnect(update, context, err):
+            await notifier.notify_admin(notify.msg_network_blip(str(err)))
+        else:
+            where = type(update).__name__ if update is not None else "unknown"
+            await notifier.notify_admin(notify.msg_unhandled_error(where, type(err).__name__, str(err)))
     try:
         if isinstance(update, Update) and update.effective_message is not None:
             await update.effective_message.reply_text(notify.user_msg_error_generic())

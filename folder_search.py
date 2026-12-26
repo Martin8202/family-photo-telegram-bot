@@ -33,7 +33,7 @@ SEP = "\\"  # 相對路徑一律用反斜線，跟 members.json 的最近資料�
 _DATE_PATTERNS = [
     re.compile(r"(?P<y>(?:19|20)\d{2})[-/.](?P<m>\d{1,2})[-/.](?P<d>\d{1,2})(?:~\d{1,2})?"),
     re.compile(r"(?P<y>(?:19|20)\d{2})(?P<m>\d{2})(?P<d>\d{2})"),
-    re.compile(r"(?:(?P<y>(?:19|20)\d{2})年)?(?P<m>\d{1,2})月(?P<d>\d{1,2})[日號]?"),
+    re.compile(r"(?:(?P<y>(?:19|20)\d{2})年)?(?P<m>\d{1,2})月(?P<d>\d{1,2})(?!\d)[日號]?"),  # 「1月101跨年」不是 1/10
     re.compile(r"(?<!\d)(?P<m>\d{1,2})/(?P<d>\d{1,2})(?!\d)"),
     re.compile(r"(?<!\d)(?P<m>\d{2})(?P<d>\d{2})(?!\d)"),
 ]
@@ -78,6 +78,13 @@ def _date_hit(q_dates, f_dates) -> bool:
 # ── 比對 ───────────────────────────────────────────────
 
 SIMILAR_THRESHOLD = 0.5
+_DAY = re.compile(r"(?:第([一二三四五六七八九十\d]{1,3})天|day\s*(\d{1,2}))", re.IGNORECASE)
+
+
+def day_no(text: str):
+    """「第五天古城球場」→「五」；不是某趟旅行的第幾天就回 None。"""
+    m = _DAY.search(text)
+    return (m.group(1) or m.group(2)) if m else None
 
 
 def match(query: str, folders: list[dict], limit: int = 5) -> list[dict]:
@@ -93,7 +100,8 @@ def match(query: str, folders: list[dict], limit: int = 5) -> list[dict]:
         f_dates, f_text = split_dates(f.get("name", ""))
         contains = bool(q_text) and q_text in f_text
         date_hit = _date_hit(q_dates, f_dates)
-        similar = bool(q_text) and difflib.SequenceMatcher(None, q_text, f_text).ratio() >= SIMILAR_THRESHOLD
+        other_day = None not in (day_no(q_text), day_no(f_text)) and day_no(q_text) != day_no(f_text)
+        similar = bool(q_text) and not other_day and difflib.SequenceMatcher(None, q_text, f_text).ratio() >= SIMILAR_THRESHOLD
         if contains or date_hit or similar:
             scored.append(((contains, date_hit, similar, f.get("mtime", 0)), f))
     scored.sort(key=lambda x: x[0], reverse=True)

@@ -82,7 +82,7 @@ async def test_no_response_reminds_then_discards_after_20_min(env):
     assert app.bot_data["sessions"].get(4001) is None
     assert not temp_dir.exists(), "清掉本機暫存"
     assert "已經先清掉了" in _texts(app, 4001)[-1]
-    assert "媽媽 3 張未選資料夾，已自動清除" in _texts(app, 999999)[-1]
+    assert "媽媽 傳了 3 張但一直沒選資料夾" in _texts(app, 999999)[-1]
     rows = app.bot_data["logs"].upload_log.read_all_rows()
     assert rows[-1]["結果"] == "未選資料夾，已清除"
 
@@ -186,7 +186,7 @@ async def test_restart_restores_pending_batch_and_reminds(env):
     await _button(app, ctx, user, upload.handle_pending_keep, "pend:keep")
     await _press(app, ctx, user, "fp:new")
     await upload.handle_folder_text(DummyUpdate(user, DummyMessage(80, "2026-11-01秋遊", 4006, app.bot)), ctx)
-    await _press(app, ctx, user, "fp:create")
+    await _press(app, ctx, user, "fp:here")
     await upload._debounce_fire(ctx_with_job(ctx, 4006))
 
     names = sorted(p.name for p in (nas_dir / "2026-11-01秋遊").iterdir())
