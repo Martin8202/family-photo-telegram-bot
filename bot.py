@@ -305,7 +305,12 @@ async def startup_recover_temp(app: Application) -> None:
             # 還沒選資料夾的批次不能補送，由 upload.restore_pending_batches 接回去問放哪
             if not session_dir.is_dir() or upload.is_pending_dir(session_dir):
                 continue
-            files = [p for p in session_dir.iterdir() if p.is_file() and p.name != storage.SESSION_INFO_FILENAME]
+            not_received = await upload.download_missing(CallbackContext(app), session_dir)
+            if not_received:
+                await upload._safe_send(CallbackContext(app), telegram_id,
+                                        notify.user_msg_download_failed_summary(len(not_received)))
+            files = [p for p in session_dir.iterdir() if p.is_file() and p.name not in storage.INTERNAL_FILENAMES
+                     and storage.temp_file_id(p) not in not_received]  # 只下載到一半的不可以當成照片存進去
             if not files:
                 continue
 
@@ -327,7 +332,10 @@ async def startup_recover_temp(app: Application) -> None:
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
             index_rows = []
             done_files = []
+            existed_count = 0
+            broken_rows = []
             for label, dest_dir in dest_targets.items():
+                on_drive = storage.index_existing(dest_dir)
                 for f in files:
                     # 復原時同樣套用檔名規則（EXIF 拍攝時間優先），與正常流程一致，
                     # 不可直接用暫存檔名 {file_id}.jpg（那不是給人看的正式檔名，§10）。
@@ -341,6 +349,17 @@ async def startup_recover_temp(app: Application) -> None:
                             received_fallback, ext=f.suffix or ".jpg", source_path=f, use_exif=cfg.USE_EXIF_TIME
                         )
                         file_id = f.stem  # 照片暫存檔名格式固定為 {file_id}{副檔名}
+                    # 關掉前就存好的（暫存要整小批存完才清）、或正在問「還要再存一份嗎」的，資料夾裡已經有了，
+                    # 不再存一份（12/27 實測：存 40 張到一半被關掉，重開後變 53 張）
+                    key, size = storage.existing_key(target_name), f.stat().st_size
+                    if (key, size) in on_drive:
+                        existed_count += 1
+                        done_files.append(f)
+                        index_rows.append((now_str, name, telegram_id, folder_name, label, on_drive[(key, size)].name, file_id))
+                        continue
+                    if storage.DOC_NAME_SEP not in f.name:  # 照片指紋一樣但比較小＝被關掉時只寫了一半
+                        broken_rows += [(now_str, name, telegram_id, "沒寫完", str(p.parent), p.name, "機器人被關掉時只寫了一半，完整的已另外補存")
+                                        for (k, n), p in on_drive.items() if k == key and n < size]
                     result = storage.copy_file_with_retry(f, dest_dir, target_name, cfg.RETRY_TIMES, cfg.RETRY_DELAYS)
                     actual_name = result.dest_path.name if result.success and result.dest_path else target_name
                     index_rows.append((now_str, name, telegram_id, folder_name, label, actual_name, file_id))
@@ -356,7 +375,14 @@ async def startup_recover_temp(app: Application) -> None:
                 except Exception:
                     logger.exception("復原批次寫入 file_index 失敗，繼續處理其餘批次")
 
+            if broken_rows:
+                try:
+                    logs.log_cleanup_batch(broken_rows)
+                except Exception:
+                    logger.exception("沒寫完的檔案寫不進待清理清單：%s", broken_rows)
             all_ok = fail_count == 0
+            await upload._safe_send(CallbackContext(app), telegram_id,
+                                    notify.user_msg_recovered(success_count + existed_count, fail_count, folder_name))
             for f in done_files:  # 補好的先清掉；留著的話，下次重開會再存一份重複的
                 try:
                     storage.safe_delete_in_temp(f, temp_root)
@@ -371,14 +397,14 @@ async def startup_recover_temp(app: Application) -> None:
                     logs.log_upload(now_str, name, telegram_id, folder_name, destination, len(files), "成功(復原)")
                 except Exception:
                     logger.exception("復原批次寫入 upload_log 失敗")
-                report_lines.append(f"✅ {name}：{len(files)} 張已補存到{notify.folder_text(folder_name)}")
+                report_lines.append("✅ " + notify.recovered_line(name, folder_name, success_count, existed_count))
             else:
                 try:
-                    logs.log_upload(now_str, name, telegram_id, folder_name, destination, success_count, "部分失敗(復原)")
+                    logs.log_upload(now_str, name, telegram_id, folder_name, destination, success_count + existed_count, "部分失敗(復原)")
                 except Exception:
                     logger.exception("復原批次寫入 upload_log 失敗")
                 report_lines.append(
-                    f"🔴 {name}／{notify.folder_text(folder_name)}：補存了 {success_count} 張，還有 {fail_count} 張存不進去"
+                    f"🔴 {name}／{notify.folder_text(folder_name)}：存好了 {success_count + existed_count} 張，還有 {fail_count} 張存不進去"
                     "（留在暫存區，下次重開機器人會再試）"
                 )
 
@@ -439,13 +465,31 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         pass  # 連錯誤通知都送不出去時，不能再往外拋而讓錯誤處理本身變成新的錯誤
 
 
+async def startup_restore_members(app: Application) -> None:
+    """成員名單讀不出來：從每週備份還原，並一定通知管理員（否則家人會全部變成陌生人）。"""
+    members: MembersStore = app.bot_data["members"]
+    if members.damaged_copy is None:
+        return
+    restored = None
+    for path in await asyncio.to_thread(admin.newest_members_backups, admin.backup_root(app.bot_data["config"])):
+        try:
+            restored = (path.parent.name[:10], await asyncio.to_thread(members.restore_from, path))
+            break
+        except (ValueError, OSError) as exc:
+            logger.warning("備份的成員名單不能用，試更早的：%s（%s）", path, exc)
+    await app.bot_data["notifier"].notify_admin(notify.msg_members_damaged(members.damaged_copy.name, restored))
+
+
 async def on_startup(app: Application) -> None:
     # 先接回沒選資料夾的照片（不需要 G:，健檢可能要等好幾分鐘）
     await upload.restore_pending_batches(CallbackContext(app))
     # Drive 不能用時不轉換舊紀錄（會全部被當成找不到）、也不補送（照片留在暫存區，下次啟動再補）
-    if await startup_health_check(app):
+    drive_ok = await startup_health_check(app)
+    await startup_restore_members(app)
+    if drive_ok:
         await startup_migrate_recent_folders(app)
         await startup_recover_temp(app)
+        await upload.resume_corrections(CallbackContext(app))
     await setup_menu(app)
 
 

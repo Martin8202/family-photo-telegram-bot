@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -279,16 +280,19 @@ def build_filename(
 
 def unique_destination(dest_dir: Path, filename: str) -> Path:
     """避免撞名：已存在就自動改名另存（加流水號），絕不覆蓋。"""
+    def taken(p: Path) -> bool:
+        return os.path.normcase(p) in _reserved or p.exists()
+
     dest_dir = Path(dest_dir)
     candidate = dest_dir / filename
-    if not candidate.exists():
+    if not taken(candidate):
         return candidate
     stem = candidate.stem
     suffix = candidate.suffix
     n = 2
     while True:
         candidate = dest_dir / f"{stem}_({n}){suffix}"
-        if not candidate.exists():
+        if not taken(candidate):
             return candidate
         n += 1
 
@@ -344,6 +348,8 @@ def validate_folder_name(name: str) -> str:
     cleaned = name.strip()
     if not cleaned:
         raise FolderNameError("資料夾名稱不能是空的，請重新輸入")
+    if not any(c.isprintable() and not c.isspace() for c in cleaned):
+        raise FolderNameError("這個名稱看不到任何字，請重新輸入")
 
     bad = sorted({c for c in cleaned if c in INVALID_FOLDER_CHARS})
     if bad:
@@ -402,6 +408,56 @@ def session_temp_dir(user_dir: Path, timestamp: datetime, folder_name: str) -> P
 SESSION_INFO_FILENAME = "_session_info.json"
 
 
+RECEIVED_FILENAME = "_received.jsonl"  # 收到哪些、哪些已經下載完
+INTERNAL_FILENAMES = {SESSION_INFO_FILENAME, RECEIVED_FILENAME}  # 暫存子夾裡不是照片的檔案
+
+
+def note_received(session_dir: Path, file_id: str, original_name: Optional[str] = None) -> None:
+    """
+    一收到就記下來，再去下載。Telegram 那邊已經當作送達、不會再送第二次，
+    還沒下載完就被關掉的話，沒有這份紀錄就沒有任何人知道少了（12/27 實測 31 張剩 6 張）。
+    """
+    _append_received(session_dir, {"got": file_id, "name": original_name})
+
+
+def note_downloaded(session_dir: Path, file_id: str) -> None:
+    _append_received(session_dir, {"done": file_id})
+
+
+_received_lock = threading.Lock()  # 好幾張同時下載完會同時寫，Windows 的附加寫入會互相蓋掉
+
+
+def _append_received(session_dir: Path, row: dict) -> None:
+    ensure_dir(session_dir)
+    with _received_lock, open(Path(session_dir) / RECEIVED_FILENAME, "a", encoding="utf-8") as f:
+        # 前面也換行：上次被關掉時可能只寫了半行，直接接上去會連這一行都讀不出來
+        f.write("\n" + json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def temp_file_id(path: Path) -> str:
+    """暫存檔名 {file_id}.jpg 或 {file_id}~{原檔名} 裡的 file_id。"""
+    return Path(path).name.split(DOC_NAME_SEP)[0].split(".")[0]
+
+
+def missing_downloads(session_dir: Path) -> list:
+    """收到了但還沒下載完的：[(file_id, 原檔名或 None)]。"""
+    try:
+        lines = (Path(session_dir) / RECEIVED_FILENAME).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    got: dict = {}
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue  # 被關掉時只寫了半行
+        if "got" in row:
+            got.setdefault(row["got"], row.get("name"))
+        else:
+            got.pop(row.get("done"), None)
+    return list(got.items())
+
+
 def write_session_info(session_dir: Path, info: dict) -> None:
     """
     在暫存子夾裡記一份側車檔，記錄這次上傳的目的地／資料夾／上傳者。
@@ -435,6 +491,10 @@ class CopyResult:
     attempts: int = 0
 
 
+_reserve_lock = threading.Lock()
+_reserved: set = set()  # 正在寫、但磁碟上可能還看不到的目的地。ponytail: 只管同一個程式內，機器人只會跑一份
+
+
 def copy_file(src: Path, dest_dir: Path, filename: str) -> Path:
     """
     單次複製：建目的地夾（如不存在）+ copy2，**撞名自動改名，絕不覆蓋**。同步函式。
@@ -448,11 +508,18 @@ def copy_file(src: Path, dest_dir: Path, filename: str) -> Path:
     """
     dest_dir = Path(dest_dir)
     ensure_dir(dest_dir)
-    dest_path = unique_destination(dest_dir, filename)
-    if dest_path.name != filename:
-        logger.info("目的地已有同名照片 [%s]，另存為 [%s]（絕不覆蓋）", filename, dest_path.name)
-    shutil.copy2(src, dest_path)
-    return dest_path
+    with _reserve_lock:  # 兩個人同時存同名的檔案，不可以都拿到同一個名字（12/27 實測會蓋掉一份）
+        dest_path = unique_destination(dest_dir, filename)
+        key = os.path.normcase(dest_path)
+        _reserved.add(key)
+    try:
+        if dest_path.name != filename:
+            logger.info("目的地已有同名照片 [%s]，另存為 [%s]（絕不覆蓋）", filename, dest_path.name)
+        shutil.copy2(src, dest_path)
+        return dest_path
+    finally:
+        with _reserve_lock:
+            _reserved.discard(key)
 
 
 def copy_file_with_retry(

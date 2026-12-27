@@ -41,6 +41,7 @@ CB_FP_NEW_PARENT = "fp:newparent"    # 上層也是新的
 CB_FP_HERE = "fp:here"               # 開新資料夾：照片放在此資料夾
 CB_FP_WITH_SUB = "fp:withsub"        # 開新資料夾：要建立子資料夾
 CB_FP_INTO_OLD = "fp:intoold"        # 加到以前資料夾內：這個資料夾裡面原本有的子資料夾
+CB_FP_CANCEL = "fp:cancel"           # 「這批傳錯了」按錯了，不改了
 CB_FP_BACK = "fp:back"               # 回到選資料夾的第一個畫面
 CB_FP_ELSEWHERE = "fp:elsewhere"     # 把剛打的新資料夾開在別的資料夾裡
 
@@ -80,6 +81,8 @@ def picker_keyboard(labels: list[str], with_restart_button: bool) -> InlineKeybo
     rows.append([InlineKeyboardButton("➕ 開新的資料夾", callback_data=CB_FP_NEW)])
     if with_restart_button:
         rows.append(restart_row())
+    else:  # 更正：按錯「這批傳錯了」要有路可以走，不然接著打的字會被當成要改放的地方
+        rows.append([InlineKeyboardButton("❌ 不改了", callback_data=CB_FP_CANCEL)])
     return InlineKeyboardMarkup(rows)
 
 

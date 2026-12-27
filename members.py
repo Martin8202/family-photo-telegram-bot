@@ -22,6 +22,7 @@ members.json 結構：
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
@@ -55,17 +56,37 @@ class MembersStore:
         self._write_queue = write_queue or default_write_queue
         self._lock = threading.RLock()  # 保護記憶體快取的讀寫一致性
         self._data: dict[str, dict] = {}
+        self.damaged_copy: Optional[Path] = None  # 名單讀不出來時，原檔另存在哪（bot.py 啟動時處理）
         self._load()
 
     def _load(self) -> None:
         with self._lock:
             if self.path.exists():
                 try:
-                    self._data = json.loads(self.path.read_text(encoding="utf-8-sig"))
-                except (json.JSONDecodeError, UnicodeDecodeError):
+                    self._data = self._read(self.path)
+                except ValueError:  # 含 JSONDecodeError、UnicodeDecodeError
+                    # 先留一份：之後有人註冊就會寫檔，原本的名單會被整個蓋掉（12/27 實測）
                     self._data = {}
+                    self.damaged_copy = self.path.with_name(f"{self.path.stem}_壞掉_{datetime.now():%Y%m%d_%H%M%S}.json")
+                    shutil.copy2(self.path, self.damaged_copy)
             else:
                 self._data = {}
+
+    @staticmethod
+    def _read(path: Path) -> dict:
+        """讀名單；內容不是「編號 → 成員」就當作壞掉（丟 ValueError）。"""
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict) or not all(isinstance(r, dict) and {"name", "status"} <= set(r) for r in data.values()):
+            raise ValueError("成員名單的格式不對")
+        return data
+
+    def restore_from(self, backup: Path) -> int:
+        """用備份還原，回傳還原了幾位。備份也讀不出來就丟 ValueError／OSError。"""
+        data = self._read(backup)
+        with self._lock:
+            self._data = {**data, **self._data}
+            self._persist()
+        return len(data)
 
     def _persist(self) -> None:
         # 在呼叫當下的執行緒序列化成字串（快照），再丟給寫入佇列落地磁碟，

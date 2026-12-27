@@ -30,6 +30,7 @@ from folder_search import SEP, day_no, has_date, location_text, match
 from keyboards import (
     CB_FP_ADD_DATE,
     CB_FP_BACK,
+    CB_FP_CANCEL,
     CB_FP_CREATE,
     CB_FP_ELSEWHERE,
     CB_FP_HERE,
@@ -64,6 +65,14 @@ MODE_UPLOAD = "upload"
 MODE_CORRECTION = "correction"
 SUBFOLDER_LIST_MAX = 8  # 選好上層後最多列幾個裡面原本的資料夾
 _PATH_SPLIT = re.compile(r"[/\\／＼]")  # 「上層/新名稱」的分隔符號（半形、全形都算）
+
+
+MAX_FOLDER_PATH = 215  # Windows 整條路徑最多 259 個字，留 44 個給檔名和 _(2)
+
+
+def upload_root(config):
+    from handlers import upload
+    return upload.drive_root(config)
 
 
 def folder_label(path: str) -> str:
@@ -246,6 +255,10 @@ async def _ask_place(context: ContextTypes.DEFAULT_TYPE, chat_id: int, st: dict,
 
 async def _create(update: Update, context: ContextTypes.DEFAULT_TYPE, st: dict, path: str) -> None:
     """建 path；第 1 層的名稱沒有日期就先提醒一句，子資料夾不問。"""
+    config = context.application.bot_data["config"]
+    if len(str(upload_root(config) / path)) > MAX_FOLDER_PATH:
+        await _send(context, update.effective_user.id, notify.user_msg_path_too_long(), reply_markup=back_keyboard())
+        return
     st["new_name"], st["stage"] = path, None
     if SEP not in path and not has_date(path):
         await _send(context, update.effective_user.id, notify.user_msg_ask_add_date(path),
@@ -375,6 +388,9 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     context.user_data[PICKER_CHOICE_KEY] = _label_of(st, data)
     if data == CB_FP_BACK:
         await _back(context, chat_id, mode)
+        return
+    if data == CB_FP_CANCEL:
+        await upload.cancel_correction(context, chat_id)
         return
     st["moved"] = True
 

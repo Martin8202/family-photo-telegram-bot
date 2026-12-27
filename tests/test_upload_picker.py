@@ -941,3 +941,199 @@ async def test_duplicate_question_keeps_the_answer(mom):
     await upload.handle_duplicate_skip(DummyUpdate(user, ask["msg"], DummyCallbackQuery("x", user, ask["msg"])), ctx)
     kept = {e["message_id"]: e["text"] for e in app.bot.edited_messages}[ask["msg"].message_id]
     assert kept == ask["text"] + "\n👉 你選了：❌ 不用了，跳過"
+
+
+# ── 把真的程式跑起來弄壞它，找到的問題（12/27）──────────────
+
+@pytest.mark.asyncio
+async def test_restart_midway_does_not_store_twice(mom):
+    """存到一半被關掉：已經存好的暫存檔還在，重開後不可以再存一份；只寫了一半的要列出來。"""
+    from pathlib import Path
+    import storage
+    from bot import startup_recover_temp
+    app, ctx, user, root = mom
+    temp = Path(app.bot_data["config"].TEMP_DIR) / "2301_媽媽" / "20260101_0000_甲"
+    storage.write_session_info(temp, {"folder": "2026-01-01甲", "name": "媽媽"})
+    for n in "abc":
+        (temp / f"{n}.jpg").write_bytes(n.encode() * 500)
+    folder = root / "2026-01-01甲"
+    a = storage.copy_file(temp / "a.jpg", folder, storage.build_filename(datetime(2026, 1, 1), source_path=temp / "a.jpg"))
+    half = folder / storage.build_filename(datetime(2026, 1, 1), source_path=temp / "b.jpg")
+    half.write_bytes(b"b" * 100)
+    await startup_recover_temp(app)
+    good = [p for p in folder.iterdir() if p != half]
+    assert a in good and len(good) == 3, "只補沒存好的"
+    assert [r["檔名"] for r in app.bot_data["logs"].cleanup_list.read_all_rows()] == [half.name]
+    assert "3 張都在「2026-01-01甲」了（1 張關掉前就存好，這次補存 2 張）" in _admin(app)[-1]
+    assert "你那 3 張都在「2026-01-01甲」裡了" in _texts(app, user.id)[-1]
+
+
+@pytest.mark.asyncio
+async def test_photos_not_yet_downloaded_survive_restart(mom):
+    """收到了、還沒下載完就被關掉：Telegram 不會再送，要自己記得去補下載。"""
+    from pathlib import Path
+    import storage
+    app, ctx, user, _ = mom
+    temp = Path(app.bot_data["config"].TEMP_DIR) / "2301_媽媽" / "20260101_0000_待選資料夾"
+    storage.write_session_info(temp, {"folder": None, "name": "媽媽"})
+    for fid in ("a", "b", "c"):
+        storage.note_received(temp, fid)
+    storage.note_downloaded(temp, "a")
+    (temp / "a.jpg").write_bytes(b"a")
+    with open(temp / storage.RECEIVED_FILENAME, "a", encoding="utf-8") as f:
+        f.write('{"got": "半')  # 最後一行只寫了一半
+    assert await upload.restore_pending_batches(ctx) == 1
+    session = app.bot_data["sessions"].get(user.id)
+    await session.pipeline.settle()
+    assert session.received_count == 3 and all(rf.downloaded for rf in session.files)
+    assert storage.missing_downloads(temp) == [], "半行後面接著寫的也要讀得到"
+
+
+@pytest.mark.asyncio
+async def test_photo_telegram_cannot_give_is_told_once(mom, monkeypatch):
+    """選好資料夾的批次，重開後有一張補下載不到：說清楚、半截檔不可以存進去、下次重開不再講。"""
+    from pathlib import Path
+    import storage
+    from bot import startup_recover_temp
+    app, ctx, user, root = mom
+    temp = Path(app.bot_data["config"].TEMP_DIR) / "2301_媽媽" / "20260101_0000_甲"
+    storage.write_session_info(temp, {"folder": "2026-01-01甲", "name": "媽媽"})
+    for fid in ("a", "b"):
+        storage.note_received(temp, fid)
+    storage.note_downloaded(temp, "a")
+    (temp / "a.jpg").write_bytes(b"a" * 100)
+    (temp / "b.jpg").write_bytes(b"b")  # 只下載到一半
+
+    async def gone(file_id):
+        raise RuntimeError("file is temporarily unavailable")
+    monkeypatch.setattr(app.bot, "get_file", gone)
+    app.bot_data["config"].DOWNLOAD_RETRY_TIMES = 1
+    await startup_recover_temp(app)
+    assert len(list((root / "2026-01-01甲").iterdir())) == 1
+    told = [t for t in _texts(app, user.id) if "1 張" in t and "沒" in t]
+    assert told and storage.missing_downloads(temp) == []
+
+
+@pytest.mark.asyncio
+async def test_correction_continues_after_restart(mom, monkeypatch):
+    """「這批傳錯了」轉到一半被關掉：重開後接著轉完、清單不重複、一定告訴兩邊結果。"""
+    import storage
+    app, ctx, user, root = mom
+    done = await _upload(app, ctx, user, ["a", "b", "c"], "2026-01-01甲")
+    batch = app.bot_data["sessions"].get_batch_for_message(user.id, done["msg"].message_id)
+    config = app.bot_data["config"]
+    path = upload._save_correction(config, user.id, batch, "2026-01-02乙")
+    first = batch.written_paths["Google Drive"][0][1]
+    storage.copy_file(first, root / "2026-01-02乙", first.name)  # 關掉前只轉了一張
+    await upload.resume_corrections(ctx)
+    assert len(list((root / "2026-01-02乙").glob("*.jpg"))) == 3
+    assert len(app.bot_data["logs"].cleanup_list.read_all_rows()) == 3 and not path.exists()
+    assert "把這 3 張改放到「2026-01-02乙」" in _texts(app, user.id)[-1] and "本來就有" not in _texts(app, user.id)[-1]
+
+
+@pytest.mark.asyncio
+async def test_correction_cancel_and_new_batch_comes_back(mom):
+    """還沒選資料夾就按上一批的「傳錯了」：按不改了、或轉完，這一批的畫面都要回來。"""
+    from test_antigravity_e2e_suite import DummyCallbackQuery
+    app, ctx, user, root = mom
+    done = await _upload(app, ctx, user, ["a"], "2026-01-01甲")
+    await _send_photo(app, ctx, user, "new", 50)
+    await upload._picker_fire(ctx_with_job(ctx, user.id))
+
+    async def wrong():
+        await upload.handle_correction_button(
+            DummyUpdate(user, done["msg"], DummyCallbackQuery("correction", user, done["msg"])), ctx)
+    await wrong()
+    assert _labels(app)[-1] == "❌ 不改了"
+    await _send_photo(app, ctx, user, "new2", 51)
+    await upload._picker_fire(ctx_with_job(ctx, user.id))
+    assert _texts(app, user.id)[-1] == "這批要改放到哪個資料夾？", "選到一半不可以被新的照片打斷"
+    await _press(app, ctx, user, "fp:cancel")
+    assert _texts(app, user.id)[-2:] == ["好的，不改了，照片還是在「2026-01-01甲」", "收到 2 張！要放進哪個資料夾？"]
+    assert ctx.user_data.get(upload.AWAITING_CORRECTION_FLAG) is False
+    await wrong()
+    assert _labels(app)[-1] == "❌ 不改了", "按過不改了，還可以再改"
+    await app.bot_data["sessions"].get(user.id).pipeline.drain()
+
+
+@pytest.mark.asyncio
+async def test_lost_picker_and_expired_question(mom):
+    """選資料夾畫面送失敗要排下一次；「還要再存一份嗎」過期了要有回應，手快多按則不吵。"""
+    from telegram.error import Forbidden
+    from test_antigravity_e2e_suite import DummyCallbackQuery
+    app, ctx, user, _ = mom
+    await _send_photo(app, ctx, user, "x", 10)
+    app.bot.send_error = Forbidden("送不出去")
+    await upload._picker_fire(ctx_with_job(ctx, user.id))
+    app.bot.send_error = None
+    assert app.job_queue.get_jobs_by_name(f"picker:{user.id}"), "要再送一次，不能停在那裡"
+    await app.bot_data["sessions"].get(user.id).pipeline.drain()
+
+    m = DummyMessage(777, "還要再存一份嗎？", user.id, app.bot)
+    await upload.handle_duplicate_skip(DummyUpdate(user, m, DummyCallbackQuery("x", user, m)), ctx)
+    assert "這題已經過期了" in _texts(app, user.id)[-1]
+
+
+@pytest.mark.asyncio
+async def test_send_retries_network_errors_only(monkeypatch):
+    import notify
+    from telegram.error import BadRequest, NetworkError
+
+    async def no_wait(_):
+        pass
+    monkeypatch.setattr(notify.asyncio, "sleep", no_wait)
+    calls = []
+
+    def flaky(errors):
+        async def send():
+            calls.append(1)
+            if errors:
+                raise errors.pop(0)
+            return "ok"
+        return send
+    assert await notify.send_with_retry(flaky([NetworkError("斷線"), NetworkError("斷線")])) == "ok" and len(calls) == 3
+    calls.clear()
+    with pytest.raises(BadRequest):
+        await notify.send_with_retry(flaky([BadRequest("太長")]))
+    assert len(calls) == 1
+
+
+def test_same_name_saved_at_the_same_time_keeps_both(tmp_path, monkeypatch):
+    """兩個人同時存同名、不同內容的文件：不可以拿到同一個檔名、蓋掉一份。"""
+    import threading
+    import storage
+    gate = threading.Barrier(2, timeout=5)
+    real = storage.shutil.copy2
+
+    def together(src, dst):
+        gate.wait()  # 兩邊都決定好檔名了，才真的寫下去
+        return real(src, dst)
+    monkeypatch.setattr(storage.shutil, "copy2", together)
+    for n in "ab":
+        (tmp_path / n).write_text(n)
+    ts = [threading.Thread(target=storage.copy_file, args=(tmp_path / n, tmp_path / "out", "收據.pdf")) for n in "ab"]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert sorted(p.read_text() for p in (tmp_path / "out").iterdir()) == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_damaged_member_list_is_kept_and_restored(mom, tmp_path):
+    import json
+    from bot import startup_restore_members
+    from handlers import admin
+    from members import MembersStore
+    app, *_ = mom
+    good = {str(i): {"name": f"家人{i}", "telegram_id": i, "joined_at": "x", "status": "已開通"} for i in (1, 2)}
+    path = tmp_path / "m" / "members.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps(good, ensure_ascii=False)[:-9], encoding="utf-8")
+    backup = admin.backup_root(app.bot_data["config"])
+    for day, text in (("2026-12-20", json.dumps(good)), ("2026-12-27", "{壞")):
+        (backup / day).mkdir(parents=True)
+        (backup / day / "members.json").write_text(text, encoding="utf-8")
+    app.bot_data["members"] = store = MembersStore(path)
+    assert store.damaged_copy.exists() and store.get(1) is None
+    await startup_restore_members(app)
+    assert store.is_approved(1) and store.is_approved(2) and MembersStore(path).get(2).name == "家人2"
+    assert "已用 2026-12-20 的備份還原 2 位成員" in _admin(app)[-1]

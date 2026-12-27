@@ -5,8 +5,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Optional
+
+from telegram.error import BadRequest, NetworkError, RetryAfter
+
+
+def _short(text: str, limit: int = 40) -> str:
+    """把家人打的字放進回覆時截短：太長會超過 Telegram 一則訊息的上限，整則送不出去。"""
+    return text if len(text) <= limit else text[:limit] + "…"
 
 
 def folder_text(path: str) -> str:
@@ -33,6 +41,22 @@ def msg_correction(uploader: str, from_folder: str, to_folder: str, moved_count:
 
 def msg_upload_all_existing(uploader: str, folder: str, count: int) -> str:
     return f"ℹ️ {uploader} 傳的 {count} 張，{folder_text(folder)}裡本來就有了，沒有重複存"
+
+
+def recovered_line(name: str, folder: str, copied: int, existed: int) -> str:
+    where = folder_text(folder)
+    if not existed:
+        return f"{name}：{copied} 張已補存到{where}"
+    if not copied:
+        return f"{name}：{existed} 張在{where}裡本來就有了，沒有再多存"
+    return f"{name}：{copied + existed} 張都在{where}了（{existed} 張關掉前就存好，這次補存 {copied} 張）"
+
+
+def msg_members_damaged(kept_as: str, restored) -> str:
+    text = f"🔴 成員名單 members.json 壞掉，讀不出來。原檔另存在 data\\{kept_as}\n"
+    if restored:
+        return text + f"已用 {restored[0]} 的備份還原 {restored[1]} 位成員；那天之後才加入的人要重新註冊"
+    return text + "找不到可用的備份，家人會被要求重新註冊。請先不要核准，把正確的 members.json 放回 data 再重開機器人"
 
 
 def msg_restart_residue(uploader: str, folder: str, count: int) -> str:
@@ -176,7 +200,7 @@ def user_msg_sub_parent_prompt(has_choices: bool) -> str:
 
 
 def user_msg_sub_parent_none(query: str) -> str:
-    return f"找不到叫「{query}」的資料夾。換個字再打一次，或新建一個"
+    return f"找不到叫「{_short(query)}」的資料夾。換個字再打一次，或新建一個"
 
 
 def user_msg_new_parent_note(parent: str, has_results: bool) -> str:
@@ -210,7 +234,7 @@ def user_msg_find_results() -> str:
 
 
 def user_msg_find_none(query: str) -> str:
-    return f"找不到叫「{query}」的資料夾"
+    return f"找不到叫「{_short(query)}」的資料夾"
 
 
 def user_msg_find_location(name: str, where: str) -> str:
@@ -238,6 +262,11 @@ def user_msg_partial_pending(stored: int, failed: int, folder: str) -> str:
     return text + (f"\n其他 {stored} 張已經存好了" if stored else "")
 
 
+def user_msg_recovered(ok: int, failed: int, folder: str) -> str:
+    text = f"✅ 剛剛機器人中斷了一下，你那 {ok} 張都在{folder_text(folder)}裡了，不用再傳" if ok else "剛剛機器人中斷了一下"
+    return text + (f"\n⚠️ 還有 {failed} 張沒存進去，照片沒有不見，已通知管理員" if failed else "")
+
+
 def user_msg_restart_confirm(count: int) -> str:
     return f"⚠️ 確定要重新開始嗎？\n目前已收到的 {count} 張照片將不會繼續上傳，需要重新傳送。"
 
@@ -248,6 +277,10 @@ def user_msg_restart_done() -> str:
 
 def user_msg_restart_while_saving() -> str:
     return "這批已經在存了（或已經存好），沒辦法中途停下來。存好後如果放錯資料夾，可以按「↩️ 這批傳錯了」"
+
+
+def user_msg_correction_cancelled(folder: str) -> str:
+    return f"好的，不改了，照片還是在{folder_text(folder)}"
 
 
 def user_msg_correction_picker() -> str:
@@ -345,6 +378,10 @@ def user_msg_you_chose(choice: str) -> str:
     return f"👉 你選了：{choice}"
 
 
+def user_msg_path_too_long() -> str:
+    return "資料夾名稱加起來太長了，電腦存不進去。請把名稱取短一點再打一次"
+
+
 def user_msg_picker_expired() -> str:
     return "這個畫面已經過期了。要上傳就直接把照片傳給我；要改放位置，請再按一次「↩️ 這批傳錯了」"
 
@@ -362,7 +399,7 @@ def user_msg_no_old_subs(parent: str) -> str:
 
 
 def user_msg_new_similar(name: str) -> str:
-    return f"以前有這些跟「{name}」相近的資料夾，是同一個的話直接點："
+    return f"以前有這些跟「{_short(name)}」相近的資料夾，是同一個的話直接點："
 
 
 def user_msg_into_old_prompt(name: str, has_choices: bool) -> str:
@@ -375,7 +412,7 @@ def user_msg_search_results() -> str:
 
 
 def user_msg_search_none(query: str) -> str:
-    return f"找不到叫「{query}」的資料夾"
+    return f"找不到叫「{_short(query)}」的資料夾"
 
 
 def user_msg_ask_add_date(name: str) -> str:
@@ -451,6 +488,10 @@ def user_msg_done(count: int, folder: str, dest_label: str, skipped_count: int =
     return base
 
 
+def user_msg_duplicate_gone() -> str:
+    return "這題已經過期了。重複的照片沒有再多存一份，資料夾裡本來就有"
+
+
 def user_msg_all_existing(count: int, folder: str) -> str:
     return f"👌 這 {count} 張{folder_text(folder)}裡本來就有了，沒有重複存"
 
@@ -486,6 +527,25 @@ def user_msg_cloud_note() -> str:
     return "☁️ 幾分鐘後在 Google Drive 上看得到"
 
 
+async def send_with_retry(send, tries: int = 3):
+    """
+    送一則訊息，網路斷線、Telegram 太忙時等一下再送。最後還是不行就丟出原本的例外。
+
+    原本送失敗就算了：「有 1 張沒收到，請再傳一次」剛好遇到斷線，就沒有人知道少了一張（12/27 實測）。
+    斷線時分不出對方收到沒，偶爾會重複一則，比漏掉好。
+    """
+    for attempt in range(1, tries + 1):
+        try:
+            return await send()
+        except BadRequest:
+            raise  # 內容有錯，再送幾次都一樣（BadRequest 是 NetworkError 的子類別，要先攔）
+        except (NetworkError, RetryAfter) as exc:
+            if attempt == tries:
+                raise
+            wait = getattr(exc, "retry_after", attempt)
+            await asyncio.sleep(min(wait.total_seconds() if hasattr(wait, "total_seconds") else wait, 10))
+
+
 class Notifier:
     """
     實際發送 Telegram 訊息的薄封裝（依賴 telegram.Bot，交由呼叫端注入）。
@@ -502,7 +562,9 @@ class Notifier:
 
     async def _send(self, chat_id: int, text: str, reply_markup=None) -> bool:
         try:
-            await self._bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
+            await send_with_retry(
+                lambda: self._bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
+            )
             return True
         except Exception as exc:  # noqa: BLE001 - 通知失敗不可中斷主流程
             self._logger.error("發送 Telegram 訊息失敗（chat_id=%s）：%s", chat_id, exc)

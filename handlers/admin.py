@@ -89,6 +89,13 @@ def latest_backup(root: Path) -> Optional[date]:
     return max(dates) if dates else None
 
 
+def newest_members_backups(root: Path) -> list[Path]:
+    """每週備份裡的 members.json，新的在前。"""
+    if not root.is_dir():
+        return []
+    return sorted((p for p in root.glob("*/members.json") if _DATE_DIR.match(p.parent.name[:10])), reverse=True)
+
+
 def backup_data(data_dir: Path, root: Path, today: date, every_days: int) -> Optional[Path]:
     """到期才備份，回傳這次的備份資料夾；沒到期回傳 None。只複製 data\\ 第一層的 json／csv。"""
     if not root.parent.is_dir():

@@ -20,9 +20,11 @@ v3 架構準則（規格書 §3.1，最重要）
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional  # noqa: F401 - 型別註記用
 
 from telegram import ReplyParameters, Update
@@ -68,11 +70,14 @@ from state import (
     should_update_confirm,
     should_update_counter,
 )
+from writequeue import atomic_write_text
 
 logger = logging.getLogger("photo-bot.upload")
 
 AWAITING_CORRECTION_FLAG = "awaiting_correction_folder"
 CORRECTION_FLAG_AT = "awaiting_correction_folder_at"
+DUP_ANSWERED_MSG = "dup_answered_msg"  # 已經回答過的「還要再存一份嗎」是哪一則
+CORRECTION_DIR = "_傳錯更正進行中"  # 暫存區裡，還沒轉完的更正記在這裡，重開後接著轉
 CORRECTION_BATCH = "correction_batch"  # 按了哪一則訊息的「↩️ 這批傳錯了」，就是改那一批
 
 NOT_STARTED_REMINDER_KEY = "last_not_started_reminder_at"
@@ -129,7 +134,9 @@ async def _safe_send(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str
     會滯留、session 卡住無法收尾。所有收尾階段的 Telegram 呼叫一律走這裡。
     """
     try:
-        return await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
+        return await notify.send_with_retry(
+            lambda: context.bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
+        )
     except Exception as exc:  # noqa: BLE001
         logger.warning("送出 Telegram 訊息失敗（chat_id=%s）：%s", chat_id, exc)
         return None
@@ -316,7 +323,10 @@ def _picker_job_name(telegram_id: int) -> str:
     return f"picker:{telegram_id}"
 
 
-def _schedule_picker(context: ContextTypes.DEFAULT_TYPE, telegram_id: int) -> None:
+PICKER_RESEND_SEC = 10  # 選資料夾畫面沒送成功，隔幾秒再送一次
+
+
+def _schedule_picker(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, delay=None) -> None:
     """照片停了 PICKER_QUIET_SEC 秒才出現選資料夾畫面，避免按鈕被後面的照片推上去（§3.1）。"""
     job_queue = context.application.job_queue
     if job_queue is None:
@@ -326,7 +336,7 @@ def _schedule_picker(context: ContextTypes.DEFAULT_TYPE, telegram_id: int) -> No
         job.schedule_removal()
     config = context.application.bot_data["config"]
     job_queue.run_once(
-        _picker_fire, when=_cfg(config, "PICKER_QUIET_SEC"), name=name,
+        _picker_fire, when=_cfg(config, "PICKER_QUIET_SEC") if delay is None else delay, name=name,
         data={"telegram_id": telegram_id}, user_id=telegram_id, chat_id=telegram_id,
     )
 
@@ -338,6 +348,8 @@ async def _picker_fire(context: ContextTypes.DEFAULT_TYPE) -> None:
     if session is None or session.stage != STAGE_AWAITING_FOLDER:
         return
     await show_upload_picker(context, session)
+    if session.picker_message_id is None:  # 剛好遇到網路斷線：原本就這樣停住，要等 10 分鐘的提醒（12/27 實測）
+        _schedule_picker(context, telegram_id, delay=PICKER_RESEND_SEC)
 
 
 async def show_upload_picker(context: ContextTypes.DEFAULT_TYPE, session, back: bool = False) -> None:
@@ -346,6 +358,8 @@ async def show_upload_picker(context: ContextTypes.DEFAULT_TYPE, session, back: 
     已經選到一半時又有照片進來：只把目前這一步移到最下面，不打回一開始（12/26）——
     原本會重置，接著打的「第一天」就變成建在最外層。
     """
+    if _correction_flag_active(context):
+        return  # 正在選上一批要改放到哪；選完會把這一批的畫面帶回來，現在插進去兩批會搞混
     if session.picker_message_id is not None and session.picker_shown_count == session.received_count:
         return
     # picker_message_id 是 None＝這一批還沒出現過畫面，user_data 裡的進度是上一批（逾時清掉）留下的
@@ -552,6 +566,14 @@ class SessionPipeline:
         self.buffer.clear()
 
 
+async def _note_safe(fn, *args) -> None:
+    """收件紀錄寫不進去不可以影響收照片，只是被關掉時會接不回還沒下載完的。"""
+    try:
+        await asyncio.to_thread(fn, *args)
+    except OSError as exc:
+        logger.warning("收件紀錄寫不進去：%s", exc)
+
+
 async def _download_one(pipeline: SessionPipeline, rf: ReceivedFile) -> None:
     """
     把一張照片從 Telegram 下載到暫存區，含重試（規格書 §6.3.2 下載重試層）。
@@ -582,6 +604,7 @@ async def _download_one(pipeline: SessionPipeline, rf: ReceivedFile) -> None:
             # 不必對同一個檔案重複做兩次雜湊。
             rf.fingerprint = await asyncio.to_thread(storage.content_fingerprint, local_path)
             rf.downloaded = True
+            await _note_safe(storage.note_downloaded, session.temp_dir, rf.file_id)
             return
         except asyncio.CancelledError:
             raise
@@ -935,6 +958,7 @@ async def handle_photo_message(update: Update, context: ContextTypes.DEFAULT_TYP
         session.first_message_id = message.message_id
     session.add_file(rf)
     session.touch(now)
+    await _note_safe(storage.note_received, session.temp_dir, rf.file_id, original_name)
     _ensure_pipeline(context, session).submit(rf)
 
     if session.inactivity_prompted:
@@ -1180,6 +1204,7 @@ async def handle_pending_keep(update: Update, context: ContextTypes.DEFAULT_TYPE
     if session.stage != STAGE_AWAITING_FOLDER:
         return
     await note_choice(query, context, update.effective_user.id, "📥 還要上傳")
+    _clear_correction_flag(context)  # 要繼續的是這一批，不是「這批傳錯了」選到一半的上一批
     session.touch()
     session.reminded_at = None
     session.picker_shown_count = -1  # 強制重發到對話最下面
@@ -1216,7 +1241,7 @@ def is_pending_dir(session_dir: Path) -> bool:
 
 
 def _scan_pending_dirs(temp_root: Path) -> list:
-    """找出所有「待選資料夾」暫存子夾：[(telegram_id, 名稱, 子夾, [檔案])]。"""
+    """找出所有「待選資料夾」暫存子夾：[(telegram_id, 名稱, 子夾, [檔案], [還沒下載完的])]。"""
     found = []
     for user_dir in temp_root.iterdir():
         if not user_dir.is_dir() or "_" not in user_dir.name:
@@ -1227,11 +1252,28 @@ def _scan_pending_dirs(temp_root: Path) -> list:
         for session_dir in sorted(p for p in user_dir.iterdir() if p.is_dir()):
             if not is_pending_dir(session_dir):
                 continue
-            files = [p for p in session_dir.iterdir() if p.is_file() and p.name != storage.SESSION_INFO_FILENAME]
-            if files:
+            files = [p for p in session_dir.iterdir() if p.is_file() and p.name not in storage.INTERNAL_FILENAMES]
+            missing = storage.missing_downloads(session_dir)
+            files = [p for p in files if storage.temp_file_id(p) not in dict(missing)]  # 只下載到一半的不算
+            if files or missing:
                 info = storage.read_session_info(session_dir) or {}
-                found.append((int(tid_str), info.get("name") or dir_name, session_dir, files))
+                found.append((int(tid_str), info.get("name") or dir_name, session_dir, files, missing))
     return found
+
+
+async def download_missing(context, session_dir: Path) -> set:
+    """已選好資料夾的批次：把被關掉時還沒下載完的補下載到暫存子夾。回傳還是下載不到的 file_id。"""
+    holder = SimpleNamespace(
+        context=context, config=_services(context)[2], session=SimpleNamespace(temp_dir=Path(session_dir)),
+    )
+    failed = set()
+    for file_id, original_name in await asyncio.to_thread(storage.missing_downloads, session_dir):
+        rf = ReceivedFile(file_id=file_id, original_name=original_name)
+        await _download_one(holder, rf)
+        if rf.download_failed:
+            failed.add(file_id)
+            await _note_safe(storage.note_downloaded, session_dir, file_id)  # 會請家人重傳，下次重開不用再講一次
+    return failed
 
 
 def _restored_file(path: Path) -> ReceivedFile:
@@ -1258,7 +1300,7 @@ async def restore_pending_batches(context) -> int:
         return 0
     now = datetime.now()
     restored = 0
-    for telegram_id, name, session_dir, files in await asyncio.to_thread(_scan_pending_dirs, temp_root):
+    for telegram_id, name, session_dir, files, missing in await asyncio.to_thread(_scan_pending_dirs, temp_root):
         if sessions.get(telegram_id) is not None:
             # shortcut: 同一人有兩個以上待選批次（極少見）只接回第一個，其餘留在暫存區、通知管理員人工處理
             logger.warning("同一人有多個待選資料夾批次，這個先不接回：%s", session_dir)
@@ -1271,11 +1313,15 @@ async def restore_pending_batches(context) -> int:
             rf = await asyncio.to_thread(_restored_file, path)
             session.add_file(rf)
             pipeline.buffer.append(rf)  # 已在暫存區，選好資料夾後收尾時直接複製
+        for file_id, original_name in missing:  # 被關掉時還沒下載完的，重新向 Telegram 要一次
+            rf = ReceivedFile(file_id=file_id, original_name=original_name, received_at=now, is_original_quality=True)
+            session.add_file(rf)
+            pipeline.submit(rf)
         # 落在停機期間的到期一律先補提醒；送不出去時讓下一輪巡邏立刻重送
         session.last_activity_at = now - timedelta(minutes=_cfg(config, "PENDING_REMIND_MIN"))
         await _send_pending_reminder(context, session, now)
         restored += 1
-        logger.info("已接回 %s 沒選資料夾的 %s 張", name, len(files))
+        logger.info("已接回 %s 沒選資料夾的 %s 張（其中 %s 張重新下載）", name, len(files) + len(missing), len(missing))
     return restored
 
 
@@ -1516,6 +1562,12 @@ async def _ask_about_duplicates(context: ContextTypes.DEFAULT_TYPE, session, tim
     )
 
 
+async def _answer_stale_duplicate(query, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """「還要再存一份嗎？」已經沒有這一題了：手快多按一下不用吵，機器人重開過或逾時就說清楚。"""
+    if getattr(query.message, "message_id", None) != context.user_data.get(DUP_ANSWERED_MSG):
+        await _reply_to_query(query, context, notify.user_msg_duplicate_gone())
+
+
 async def handle_duplicate_copy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """使用者選「要，還是存一份」：把這些重複照片照常複製進去。"""
     query = update.callback_query
@@ -1524,9 +1576,11 @@ async def handle_duplicate_copy(update: Update, context: ContextTypes.DEFAULT_TY
     telegram_id = update.effective_user.id
     pending = sessions.get_pending_duplicates(telegram_id)
     if pending is None or pending.decided:
+        await _answer_stale_duplicate(query, context)
         return
     pending.decided = True
     sessions.clear_pending_duplicates(telegram_id)
+    context.user_data[DUP_ANSWERED_MSG] = getattr(query.message, "message_id", None)
     await note_choice(query, context, telegram_id, "✅ 要，還是存一份")
 
     # 立刻回覆一句，複製可能要跑一陣子（重試、多目的地）——沒有這句的話，
@@ -1591,9 +1645,11 @@ async def handle_duplicate_skip(update: Update, context: ContextTypes.DEFAULT_TY
     telegram_id = update.effective_user.id
     pending = sessions.get_pending_duplicates(telegram_id)
     if pending is None or pending.decided:
+        await _answer_stale_duplicate(query, context)
         return
     pending.decided = True
     sessions.clear_pending_duplicates(telegram_id)
+    context.user_data[DUP_ANSWERED_MSG] = getattr(query.message, "message_id", None)
     await note_choice(query, context, telegram_id, "❌ 不用了，跳過")
     await _discard_pending_duplicates(context, pending)
     if pending.session is not None:
@@ -1808,14 +1864,30 @@ async def finish_correction_pick(update: Update, context: ContextTypes.DEFAULT_T
         )
         return
     _clear_correction_flag(context)
-    query = update.callback_query
-    # query.message 可能是超過 48 小時的 InaccessibleMessage（沒有 reply_text），
-    # 傳 None 讓 _apply_correction 走 chat_id 直送的路徑。
-    msg = getattr(query, "message", None)
-    await _apply_correction(update, context, folder, batch, message=msg if hasattr(msg, "reply_text") else None)
+    await _apply_correction(update, context, folder, batch)
+    await _bring_back_picker(context, update.effective_user.id)
 
 
-async def _apply_correction(update: Update, context: ContextTypes.DEFAULT_TYPE, new_folder: str, batch, message=None) -> None:
+async def cancel_correction(context: ContextTypes.DEFAULT_TYPE, telegram_id: int) -> None:
+    """按錯「這批傳錯了」：什麼都不動。"""
+    batch = correction_batch(context, telegram_id)
+    _clear_correction_flag(context)
+    folder_picker.clear(context)
+    await folder_picker.close_screen(context, telegram_id)
+    if batch is not None:
+        await _safe_send(context, telegram_id, notify.user_msg_correction_cancelled(batch.folder))
+    await _bring_back_picker(context, telegram_id)
+
+
+async def _bring_back_picker(context: ContextTypes.DEFAULT_TYPE, telegram_id: int) -> None:
+    """處理完上一批的更正：還有一批照片在等選資料夾的話，把它的畫面帶回最下面。"""
+    session = _services(context)[3].get(telegram_id)
+    if context.user_data is not None and session is not None and session.stage == STAGE_AWAITING_FOLDER:
+        session.picker_shown_count = -1
+        await show_upload_picker(context, session)
+
+
+async def _apply_correction(update: Update, context: ContextTypes.DEFAULT_TYPE, new_folder: str, batch) -> None:
     """
     受理「這批傳錯了」的新資料夾輸入。**只做受理與回覆，實際搬移交給背景**（§3.1）。
 
@@ -1824,23 +1896,49 @@ async def _apply_correction(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     沒用、別人傳照片也不會被處理。這正是 v3 重構要根除的問題，更正流程漏掉了。
     """
     telegram_id = update.effective_user.id
-    message = message or update.effective_message
     if batch is None or batch.corrected or not new_folder:
         return
     batch.corrected = True  # 首次生效後立即失效，避免重複複製（§6.3）
 
-    if message is not None and hasattr(message, "reply_text"):
-        await message.reply_text(notify.user_msg_correction_processing(new_folder))
-    else:
-        message = None  # 訊息不可存取，後續一律以 chat_id 直送
-        await _safe_send(context, telegram_id, notify.user_msg_correction_processing(new_folder))
+    await _safe_send(context, telegram_id, notify.user_msg_correction_processing(new_folder))
     # 交給背景執行，本函式立刻返回，不佔住 update 佇列
     context.application.create_task(
-        _run_correction(context, telegram_id, batch, new_folder, message)
+        _run_correction(context, telegram_id, batch, new_folder)
     )
 
 
-async def _run_correction(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, batch, new_folder: str, message) -> None:
+def _save_correction(config, telegram_id: int, batch, new_folder: str) -> Path:
+    """開始轉之前先記下要轉哪些：轉到一半被關掉時，重開才接得回來（原本轉一半就沒下文，12/27 實測）。"""
+    path = Path(config.TEMP_DIR) / CORRECTION_DIR / f"{telegram_id}_{datetime.now():%Y%m%d%H%M%S%f}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def plain(groups: dict) -> dict:
+        return {label: [[fid, str(p)] for fid, p in pairs] for label, pairs in groups.items()}
+    atomic_write_text(path, json.dumps({
+        "telegram_id": telegram_id, "folder": batch.folder, "new_folder": new_folder,
+        "destination_label": batch.destination_label,
+        "written_paths": plain(batch.written_paths), "existing_paths": plain(batch.existing_paths),
+    }, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+async def resume_corrections(context) -> None:
+    """啟動時接著轉完上次沒轉完的「這批傳錯了」。已經轉過去的不會再轉一次。"""
+    folder = Path(_services(context)[2].TEMP_DIR) / CORRECTION_DIR
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+            batch = CompletedBatch(
+                telegram_id=d["telegram_id"], folder=d["folder"], destination_label=d["destination_label"], files=[],
+                written_paths=d["written_paths"], existing_paths=d["existing_paths"], completed_at=datetime.now(),
+            )
+            await _run_correction(context, d["telegram_id"], batch, d["new_folder"], journal=path)
+        except Exception:  # noqa: BLE001 - 一筆接不回來，不可以擋住機器人啟動
+            logger.exception("接著轉上次沒轉完的更正失敗：%s", path)
+
+
+async def _run_correction(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, batch, new_folder: str,
+                          journal: Optional[Path] = None) -> None:
     """
     實際把這批照片複製到新資料夾（背景執行，含進度條與寫入節流）。
 
@@ -1852,6 +1950,12 @@ async def _run_correction(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, 
     uploader = members.get(telegram_id)
     uploader_name = uploader.name if uploader else str(telegram_id)
 
+    resumed = journal is not None
+    if not resumed:
+        try:
+            journal = await asyncio.to_thread(_save_correction, config, telegram_id, batch, new_folder)
+        except OSError as exc:
+            logger.warning("更正的進度記不下來，照樣轉（被關掉時會接不回來）：%s", exc)
     cleanup_rows = []
     index_rows = []
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -1907,7 +2011,10 @@ async def _run_correction(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, 
 
             there = await asyncio.to_thread(_there)
             if there is not None:
-                already_ids.add(file_id)
+                if resumed:  # 上次關掉前轉過去的，不是「那裡本來就有」
+                    index_rows.append((now_str, uploader_name, telegram_id, new_folder, label, there.name, file_id))
+                else:
+                    already_ids.add(file_id)
                 placed[(label, old_path)] = there
                 new_existing_paths.setdefault(label, []).append((file_id, there))
                 if old_path in written:
@@ -1982,10 +2089,7 @@ async def _run_correction(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, 
         sessions.set_last_batch(moved)
 
     done_text = notify.user_msg_correction_done(total_moved, new_folder, len(already_ids), len(failed_file_ids))
-    if message is not None:
-        sent = await message.reply_text(done_text, reply_markup=correction_keyboard())
-    else:
-        sent = await _safe_send(context, telegram_id, done_text, reply_markup=correction_keyboard())
+    sent = await _safe_send(context, telegram_id, done_text, reply_markup=correction_keyboard())
     if moved is not None:
         sessions.bind_batch_message(moved, getattr(sent, "message_id", None))
     await _write_record_safe(
@@ -2006,3 +2110,6 @@ async def _run_correction(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, 
         notify.msg_correction(uploader_name, batch.folder, new_folder, total_moved, len(cleanup_rows), len(kept),
                               len(failed_file_ids))
     )
+    if journal is not None:
+        await _safe_delete_temp(journal, Path(config.TEMP_DIR))
+    await _bring_back_picker(context, telegram_id)

@@ -63,7 +63,7 @@ async def test_no_session_photo_goes_to_temp(env):
     assert session is not None and session.stage == "awaiting_folder"
     await session.pipeline.settle()
     assert session.received_count == 1
-    assert len([p for p in session.temp_dir.iterdir() if p.name != storage.SESSION_INFO_FILENAME]) == 1
+    assert len([p for p in session.temp_dir.iterdir() if p.name not in storage.INTERNAL_FILENAMES]) == 1
 
 
 @pytest.mark.asyncio
